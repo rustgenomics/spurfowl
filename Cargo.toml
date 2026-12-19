@@ -10,8 +10,8 @@ version = "0.4.2"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
-repository = "https://github.com/koensci/spurfowl"
-documentation = "https://github.com/koensci/spurfowl#readme"
+repository = "https://github.com/rustgenomics/spurfowl"
+documentation = "https://github.com/rustgenomics/spurfowl#readme"
 keywords = ["bioinformatics", "wes", "dna-seq", "genomics", "variant-calling"]
 
 [workspace.dependencies]

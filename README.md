@@ -2,14 +2,14 @@
 
 <img src="docs/figures/spurfowl_logo.png" align="right" width="165" alt="Spurfowl logo" />
 
-[![CI](https://github.com/koensci/spurfowl/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/spurfowl/actions/workflows/ci.yml)
+[![CI](https://github.com/rustgenomics/spurfowl/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/spurfowl/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/spurfowl.svg)](https://crates.io/crates/spurfowl)
-[![MSRV](https://img.shields.io/badge/MSRV-1.87%2B-blue.svg)](https://github.com/koensci/spurfowl/blob/main/Cargo.toml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/koensci/spurfowl/blob/main/LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.87%2B-blue.svg)](https://github.com/rustgenomics/spurfowl/blob/main/Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/rustgenomics/spurfowl/blob/main/LICENSE)
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome (WES) and targeted DNA panel FASTQs.**
 
-`spurfowl` (`v0.3.5`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/koensci/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/koensci/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.1.6`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 12`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.8 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
+`spurfowl` (`v0.3.5`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.1.6`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 12`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.8 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
 
 <br clear="right" />
 
@@ -29,7 +29,7 @@
 ## Installation
 
 ### Prebuilt Binaries
-Download archives and `SHA256SUMS.txt` for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) from [GitHub Releases](https://github.com/koensci/spurfowl/releases).
+Download archives and `SHA256SUMS.txt` for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) from [GitHub Releases](https://github.com/rustgenomics/spurfowl/releases).
 
 ### From crates.io
 Requires Rust `>= 1.87`, `cmake`, and a C compiler (for `zlib-ng`):
@@ -39,7 +39,7 @@ cargo install spurfowl
 
 ### From Source
 ```bash
-git clone https://github.com/koensci/spurfowl.git
+git clone https://github.com/rustgenomics/spurfowl.git
 cd spurfowl
 cargo build --release
 ./target/release/spurfowl --help
@@ -196,4 +196,4 @@ ln -s "$(pwd)/.agents/skills/spurfowl" ~/.gemini/config/skills/spurfowl
 
 ## License
 
-MIT License — see [LICENSE](https://github.com/koensci/spurfowl/blob/main/LICENSE).
+MIT License — see [LICENSE](https://github.com/rustgenomics/spurfowl/blob/main/LICENSE).
