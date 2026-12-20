@@ -61,7 +61,7 @@ Key `index` flags: `--fasta` (plain or `.fa.gz`), `--bed` or `--gtf`, `-o/--out`
 
 ## 2. Build & Inspect an Optional `.gann` v1 Companion DB (`build-db`, `inspect-db`)
 
-An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`4,000` SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse incl. HeLa, HEK293T, GM12878 + 10 Ewing sarcoma lines) and microbial/vector screen (35-taxon microbial/viral/cross-species panel + 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, or custom cell-line/microbial panels.
+An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`8,000` SNPs × `1,069` cell lines) and microbial/vector screen (35-taxon microbial/viral/cross-species panel + 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, or custom cell-line/microbial panels.
 
 ```bash
 spurfowl build-db -t 8 \

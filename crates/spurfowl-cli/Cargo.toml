@@ -20,7 +20,7 @@ path = "src/main.rs"
 clap.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
-spurfowl-core = { version = "0.4.4", path = "../spurfowl-core" }
+spurfowl-core = { version = "0.4.5", path = "../spurfowl-core" }
 
 [dev-dependencies]
 flate2.workspace = true

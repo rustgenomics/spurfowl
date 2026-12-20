@@ -521,7 +521,7 @@ pub fn estimate_contamination(
             sites_evaluated: obs_sites.len(),
             hom_sites_with_minor: 0,
             method,
-            status: "Insufficient_SNPs",
+            status: "Insufficient",
         };
     }
 

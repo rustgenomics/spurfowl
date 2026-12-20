@@ -262,9 +262,9 @@ pub struct ProfileConfig {
     pub forced_haplotypes: Vec<TumorHaplotypeProbe>,
     /// Hard ceiling on total active-region byte-arena RAM (default `MAX_GLOBAL_ARENA_BYTES` = 1024 MiB).
     pub max_arena_bytes: usize,
-    /// Enable lazy-loaded built-in DepMap (`4,000` FP SNPs × `1,067` cell lines: 1,042 DepMap +
-    /// 15 workhorse + 10 Ewing sarcoma lines) + `35`-taxon microbial/viral/cross-species panel +
-    /// 17 PerturbAtlas vector cassettes QC when no external `-d` DB is supplied (default `true`).
+    /// Enable lazy-loaded built-in DepMap (`8,000` FP SNPs × `1,069` cell lines) + `35`-taxon
+    /// microbial/viral/cross-species panel + 17 PerturbAtlas vector cassettes QC when no external
+    /// `-d` DB is supplied (default `true`).
     pub enable_builtin_qc: bool,
     pub chunk_size: usize,
     pub chunks_per_wave: usize,
@@ -343,7 +343,7 @@ pub struct ProfileResult {
     pub indel_hints: FxHashMap<NormalIndelHintKey, u32>,
     /// Exact tracked-site counts for `.gann`/`.lann`/`.sann` `CommonBaf`/population SNPs and `FpSnps`.
     pub tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
-    /// Per-site counts for the built-in 4,000-SNP GRCh38 DepMap panel (populated when no external DB
+    /// Per-site counts for the built-in 8,000-SNP GRCh38 DepMap panel (populated when no external DB
     /// is loaded and `ProfileConfig::enable_builtin_qc` is `true`; keeps `tracked_sites` untouched
     /// so DB-free CNV/variant behavior stays 100% bit-identical).
     pub builtin_fp_counts: Vec<SiteCounts>,
@@ -1874,7 +1874,7 @@ pub fn run_single_pass_profile(
             }
         }
     } else if ann.is_none() && cfg.enable_builtin_qc {
-        // Default zero-setup built-in GRCh38 DepMap FP tracking (4,000 SNPs; 0 active on non-human/toy chroms).
+        // Default zero-setup built-in GRCh38 DepMap FP tracking (8,000 SNPs; 0 active on non-human/toy chroms).
         let panel = builtin_depmap_panel();
         builtin_fp_counts = vec![SiteCounts::default(); panel.num_fp_sites()];
         for (fi, fp) in panel.fp_snps().iter().enumerate() {

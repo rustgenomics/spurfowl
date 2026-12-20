@@ -2,6 +2,14 @@
 
 All notable changes to Spurfowl are documented in this file.
 
+## [0.4.5] - 2026-12-20
+
+### Changed
+- **Synced `genomics-core`, `genomics-qc`, and `genomics-anno` from `0.3.3` to `0.4.0`:**
+  - Expanded embedded GRCh38 DepMap/CCLE fingerprint panel to `8,000` SNPs × `1,069` cell lines (`+2,900` ENCODE cCRE/DHS open-chromatin SNPs, `+1,100` GENCODE v50 exon/3'-UTR SNPs, `WTC11` & `GM23338`/`PGP1` iPSC lines).
+  - `>350×` faster 2-line mixture solver, lossless grey-zone `.fp_sites.tsv.gz` reporting, 50:50 `Contam_Alpha` fixes, and 4-bitvector `cohort-qc` with donor clustering.
+  - Unified `Contam_Status` to `"Insufficient"` at the 15-site floor across `spurfowl-core`, `spurfowl-cli`, and `genomics-qc`.
+
 ## [0.4.4] - 2026-12-20
 
 ### Changed

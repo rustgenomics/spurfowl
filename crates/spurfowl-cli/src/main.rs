@@ -807,7 +807,7 @@ fn run() -> Result<()> {
                 } else if let Some(m) = fp.top_matches.first() {
                     fp_top = format!("{}({})", m.name, m.model_id);
                 }
-                if contam_status == "Insufficient_SNPs" && fp.raw.ref_free_contam.hom_sites_tested >= 5 {
+                if contam_status == "Insufficient" && fp.raw.ref_free_contam.hom_sites_tested >= 15 {
                     contam_alpha = fp.raw.ref_free_contam.estimated_alpha;
                     contam_status = fp.raw.ref_free_contam.status;
                 }
