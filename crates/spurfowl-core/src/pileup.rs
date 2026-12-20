@@ -38,10 +38,12 @@ use crate::io::{
 use crate::microbial::{MicrobialAccum, MicrobialScreenIndex};
 use crate::seq::{append_normalized, append_revcomp_normalized, base_to_2bit};
 use crate::sann::{MmapAnn, SannBinding, GNOMAD_FLAG_COMMON_BAF};
+use genomics_core::seq::{is_clean_upper_acgt, revcomp_clean_upper_acgt_into};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Resolution of background strand & read-orientation tiles (50 bp -> ~12 MB for 60 Mb WES).
 pub const BG_TILE_BP: usize = 50;
@@ -186,6 +188,18 @@ impl CompactAltObs {
             self.clipped_cnt = self.clipped_cnt.saturating_add(1);
         }
     }
+
+    #[inline]
+    pub fn merge_from(&mut self, other: &Self) {
+        self.alt_fwd = self.alt_fwd.saturating_add(other.alt_fwd);
+        self.alt_rev = self.alt_rev.saturating_add(other.alt_rev);
+        self.alt_f1r2 = self.alt_f1r2.saturating_add(other.alt_f1r2);
+        self.alt_f2r1 = self.alt_f2r1.saturating_add(other.alt_f2r1);
+        self.bq_sum = self.bq_sum.saturating_add(other.bq_sum);
+        self.mapq_sum = self.mapq_sum.saturating_add(other.mapq_sum);
+        self.near_end_cnt = self.near_end_cnt.saturating_add(other.near_end_cnt);
+        self.clipped_cnt = self.clipped_cnt.saturating_add(other.clipped_cnt);
+    }
 }
 
 /// Per-50-bp-tile background strand & orientation counts `[fwd, rev, f1r2, f2r1]`.
@@ -248,9 +262,9 @@ pub struct ProfileConfig {
     pub forced_haplotypes: Vec<TumorHaplotypeProbe>,
     /// Hard ceiling on total active-region byte-arena RAM (default `MAX_GLOBAL_ARENA_BYTES` = 1024 MiB).
     pub max_arena_bytes: usize,
-    /// Enable lazy-loaded built-in DepMap (`2,000` FP SNPs × `1,067` cell lines: 1,042 DepMap +
-    /// 15 workhorse + 10 Ewing sarcoma lines) + 8 *Mycoplasma* + 6 viruses + 17 PerturbAtlas
-    /// vector cassettes QC when no external `-d` DB is supplied (default `true`).
+    /// Enable lazy-loaded built-in DepMap (`4,000` FP SNPs × `1,067` cell lines: 1,042 DepMap +
+    /// 15 workhorse + 10 Ewing sarcoma lines) + `35`-taxon microbial/viral/cross-species panel +
+    /// 17 PerturbAtlas vector cassettes QC when no external `-d` DB is supplied (default `true`).
     pub enable_builtin_qc: bool,
     pub chunk_size: usize,
     pub chunks_per_wave: usize,
@@ -329,7 +343,7 @@ pub struct ProfileResult {
     pub indel_hints: FxHashMap<NormalIndelHintKey, u32>,
     /// Exact tracked-site counts for `.gann`/`.lann`/`.sann` `CommonBaf`/population SNPs and `FpSnps`.
     pub tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
-    /// Per-site counts for the built-in 2,000-SNP GRCh38 DepMap panel (populated when no external DB
+    /// Per-site counts for the built-in 4,000-SNP GRCh38 DepMap panel (populated when no external DB
     /// is loaded and `ProfileConfig::enable_builtin_qc` is `true`; keeps `tracked_sites` untouched
     /// so DB-free CNV/variant behavior stays 100% bit-identical).
     pub builtin_fp_counts: Vec<SiteCounts>,
@@ -376,68 +390,14 @@ impl ProfileResult {
         self.alt_obs.retain(|_, obs| obs.total() >= min_alt);
         self.alt_obs.shrink_to_fit();
     }
-
-    #[inline]
-    fn inc_depth(&mut self, d_idx: usize) {
-        let cur = self.target_depth[d_idx];
-        if cur < u16::MAX {
-            self.target_depth[d_idx] = cur + 1;
-        } else {
-            *self.depth_overflow.entry(d_idx).or_insert(0) += 1;
-        }
-    }
-
-    /// Branchless NEON/AVX2-vectorizable depth increment over `[d_start..d_start + q_slice.len())`
-    /// gated on `phred >= min_bq`, falling back to `inc_depth` only if any base hits `u16::MAX`.
-    #[inline]
-    fn inc_depth_span_by_qual(&mut self, d_start: usize, q_slice: &[u8], min_bq: u8) {
-        if q_slice.is_empty() || min_bq > 222 {
-            return;
-        }
-        let min_q_ascii = if min_bq == 0 { 0u8 } else { min_bq + 33 };
-        let d_slice = &mut self.target_depth[d_start..d_start + q_slice.len()];
-        if d_slice.iter().copied().max().unwrap_or(0) < u16::MAX {
-            for (d, &q) in d_slice.iter_mut().zip(q_slice) {
-                *d += u16::from(q >= min_q_ascii);
-            }
-        } else {
-            for (k, &q) in q_slice.iter().enumerate() {
-                if q >= min_q_ascii {
-                    self.inc_depth(d_start + k);
-                }
-            }
-        }
-    }
-
-    /// Branchless NEON/AVX2-vectorizable depth increment for overlapping paired-end spans
-    /// gated on `max(q1, q2) >= min_bq`, with exact `u16::MAX` overflow fallback.
-    #[inline]
-    fn inc_depth_span_max_qual(&mut self, d_start: usize, q1: &[u8], q2: &[u8], min_bq: u8) {
-        let len = q1.len().min(q2.len());
-        if len == 0 || min_bq > 222 {
-            return;
-        }
-        let min_q_ascii = if min_bq == 0 { 0u8 } else { min_bq + 33 };
-        let d_slice = &mut self.target_depth[d_start..d_start + len];
-        if d_slice.iter().copied().max().unwrap_or(0) < u16::MAX {
-            for ((d, &a), &b) in d_slice.iter_mut().zip(&q1[..len]).zip(&q2[..len]) {
-                *d += u16::from(a.max(b) >= min_q_ascii);
-            }
-        } else {
-            for (k, (&a, &b)) in q1[..len].iter().zip(&q2[..len]).enumerate() {
-                if a.max(b) >= min_q_ascii {
-                    self.inc_depth(d_start + k);
-                }
-            }
-        }
-    }
 }
 
-/// 64-way sharded 2-tier alt-allele accumulator: stores 1st observation in compact 4-byte
+/// Sharded 2-tier alt-allele accumulator: stores 1st observation in compact 4-byte
 /// sharded `singletons` (eliminating 400+ MB transient HashMap resize spikes on deep WES)
 /// and promotes to `multi` (`CompactAltObs`) on the 2nd observation.
 struct TwoTierAltStore {
     singletons: Vec<FxHashMap<u64, u32>>,
+    shard_mask: usize,
     multi: FxHashMap<u64, CompactAltObs>,
 }
 
@@ -445,16 +405,20 @@ const ALT_SINGLETON_SHARDS: usize = 16;
 
 impl Default for TwoTierAltStore {
     fn default() -> Self {
-        Self {
-            singletons: (0..ALT_SINGLETON_SHARDS)
-                .map(|_| FxHashMap::default())
-                .collect(),
-            multi: FxHashMap::default(),
-        }
+        Self::with_singleton_shards(ALT_SINGLETON_SHARDS)
     }
 }
 
 impl TwoTierAltStore {
+    fn with_singleton_shards(n_shards: usize) -> Self {
+        let n = n_shards.max(1).next_power_of_two();
+        Self {
+            singletons: (0..n).map(|_| FxHashMap::default()).collect(),
+            shard_mask: n - 1,
+            multi: FxHashMap::default(),
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn record(
@@ -472,7 +436,7 @@ impl TwoTierAltStore {
             obs.add_one(is_rc, is_f1r2, is_paired, near_end, is_clipped, phred, mapq);
             return;
         }
-        let shard = ((key >> 2) as usize) & (ALT_SINGLETON_SHARDS - 1);
+        let shard = ((key >> 2) as usize) & self.shard_mask;
         if let Some(prev_packed) = self.singletons[shard].remove(&key) {
             let mut obs = unpack_singleton_obs(prev_packed);
             obs.add_one(is_rc, is_f1r2, is_paired, near_end, is_clipped, phred, mapq);
@@ -485,29 +449,40 @@ impl TwoTierAltStore {
         }
     }
 
-    /// Finalize into `alt_obs`: retains all multi-read alleles (`>= 2`) plus 1-read alleles
-    /// matching `keep_all || retain_keys.contains(k)`.
-    fn into_alt_map(
+    /// Finalize into `out`, merging all multi-read alleles (`>= 2`) plus 1-read alleles
+    /// matching `keep_all || retain_keys.contains(k)`, and releasing singleton storage immediately.
+    fn merge_into_alt_map(
         self,
+        out: &mut FxHashMap<u64, CompactAltObs>,
         keep_all: bool,
         retain_keys: Option<&FxHashSet<u64>>,
-    ) -> FxHashMap<u64, CompactAltObs> {
-        let mut out = self.multi;
+    ) {
+        out.reserve(self.multi.len());
+        for (k, obs) in self.multi {
+            out.entry(k)
+                .and_modify(|cur| cur.merge_from(&obs))
+                .or_insert(obs);
+        }
         if keep_all {
             for shard in self.singletons {
                 for (k, v) in shard {
-                    out.entry(k).or_insert_with(|| unpack_singleton_obs(v));
+                    let obs = unpack_singleton_obs(v);
+                    out.entry(k)
+                        .and_modify(|cur| cur.merge_from(&obs))
+                        .or_insert(obs);
                 }
             }
         } else if let Some(keys) = retain_keys {
             for &k in keys {
-                let shard = ((k >> 2) as usize) & (ALT_SINGLETON_SHARDS - 1);
+                let shard = ((k >> 2) as usize) & self.shard_mask;
                 if let Some(&v) = self.singletons[shard].get(&k) {
-                    out.entry(k).or_insert_with(|| unpack_singleton_obs(v));
+                    let obs = unpack_singleton_obs(v);
+                    out.entry(k)
+                        .and_modify(|cur| cur.merge_from(&obs))
+                        .or_insert(obs);
                 }
             }
         }
-        out
     }
 }
 
@@ -559,17 +534,105 @@ impl MsiTargetIndex {
     }
 }
 
+/// Fixed deterministic number of contiguous target shards for paired-end merge.
+/// Keeping the shard partition fixed (independent of `-t`) guarantees 100% SHA-256
+/// bitwise reproducibility across `-t 1`, `-t 4`, `-t 8`, `-t 12`, and `-t 32` even
+/// under tight `--max-arena-mb` eviction and reservoir sampling.
+const MERGE_SHARDS: usize = 8;
+
 /// Sub-chunk task granularity inside Rayon alignment waves (preserves exact 4,096-pair logical
 /// `best_in_chunk` dedup windows while eliminating tail-stragglers on 8+ cores).
 const ALIGN_SUB_CHUNK: usize = 512;
 
 type UmiMemberList = SmallVec<[(u32, bool, bool); 4]>;
 
-/// Reusable single-threaded merge buffers (owned by consumer thread or `-t 1` main thread).
-struct PairedMergeScratch {
-    best_in_chunk: FxHashMap<u64, (usize, u32, u32, bool, bool)>,
-    skip_mask: Vec<u64>,
-    umi_members: FxHashMap<u64, UmiMemberList>,
+/// Deterministic partition of `0..num_targets` into `num_shards <= MERGE_SHARDS` contiguous
+/// target ranges balanced by padded target length.
+#[derive(Copy, Clone)]
+struct ShardPartition {
+    num_shards: usize,
+    ranges: [(usize, usize); MERGE_SHARDS],
+    shard_ends: [u32; MERGE_SHARDS],
+}
+
+impl ShardPartition {
+    fn single(num_targets: usize) -> Self {
+        let mut ranges = [(0usize, 0usize); MERGE_SHARDS];
+        ranges[0] = (0, num_targets);
+        let shard_ends = [u32::MAX; MERGE_SHARDS];
+        Self {
+            num_shards: 1,
+            ranges,
+            shard_ends,
+        }
+    }
+
+    fn build(idx: &MmapIndex) -> Self {
+        let targets = idx.targets();
+        let num_targets = targets.len();
+        if num_targets <= 1 {
+            return Self::single(num_targets);
+        }
+        // Verify contiguous depth offsets and monotonic MSI target ordering so `split_at_mut`
+        // is guaranteed valid even on custom/synthetic `.sidx` files.
+        let mut running_depth = 0u64;
+        let depth_contiguous = targets.iter().all(|t| {
+            let ok = t.depth_offset == running_depth;
+            running_depth = running_depth.saturating_add(t.seq_len as u64);
+            ok
+        }) && running_depth == idx.header().total_padded_bp;
+        let msi_monotonic = idx
+            .msi_loci()
+            .windows(2)
+            .all(|w| w[0].target_id <= w[1].target_id);
+        if !depth_contiguous || !msi_monotonic {
+            return Self::single(num_targets);
+        }
+
+        let num_shards = num_targets.clamp(1, MERGE_SHARDS);
+        let total_bp = idx.header().total_padded_bp;
+        let mut ranges = [(0usize, 0usize); MERGE_SHARDS];
+        let mut shard_ends = [u32::MAX; MERGE_SHARDS];
+        let mut cur_t = 0usize;
+        let mut cum_bp = 0u64;
+        for s in 0..num_shards {
+            let t_start = cur_t;
+            let t_end = if s + 1 == num_shards {
+                num_targets
+            } else {
+                let goal_bp = total_bp.saturating_mul((s + 1) as u64) / num_shards as u64;
+                let max_end = num_targets - (num_shards - 1 - s);
+                // Always include at least 1 target per shard.
+                cum_bp = cum_bp.saturating_add(targets[cur_t].seq_len as u64);
+                cur_t += 1;
+                while cur_t < max_end && cum_bp < goal_bp {
+                    cum_bp = cum_bp.saturating_add(targets[cur_t].seq_len as u64);
+                    cur_t += 1;
+                }
+                cur_t
+            };
+            ranges[s] = (t_start, t_end);
+            shard_ends[s] = t_end.min(u32::MAX as usize) as u32;
+        }
+        Self {
+            num_shards,
+            ranges,
+            shard_ends,
+        }
+    }
+
+    #[inline]
+    fn shard_for_target(&self, target_id: u32) -> usize {
+        let mut s = 0usize;
+        while s + 1 < self.num_shards && target_id >= self.shard_ends[s] {
+            s += 1;
+        }
+        s
+    }
+}
+
+/// Reusable per-shard orientation and reference-unpack scratch buffers.
+struct ShardScratch {
     oriented_r1_seq: Vec<u8>,
     oriented_r1_qual: Vec<u8>,
     oriented_r2_seq: Vec<u8>,
@@ -579,12 +642,9 @@ struct PairedMergeScratch {
     merge_ref_buf: Vec<u8>,
 }
 
-impl PairedMergeScratch {
+impl ShardScratch {
     fn new() -> Self {
         Self {
-            best_in_chunk: FxHashMap::default(),
-            skip_mask: Vec::with_capacity(64),
-            umi_members: FxHashMap::default(),
             oriented_r1_seq: Vec::with_capacity(256),
             oriented_r1_qual: Vec::with_capacity(256),
             oriented_r2_seq: Vec::with_capacity(256),
@@ -594,6 +654,287 @@ impl PairedMergeScratch {
             merge_ref_buf: Vec::with_capacity(512),
         }
     }
+}
+
+/// Target-disjoint mutable pileup & active-region state for one shard `[target_start, target_end)`.
+struct TargetShardState<'a> {
+    shard_idx: usize,
+    target_start: usize,
+    depth_base: usize,
+    target_depth: &'a mut [u16],
+    depth_overflow: FxHashMap<usize, u32>,
+    bg_tile_base: usize,
+    bg_tiles: &'a mut [BgTileCounts],
+    target_read_counts: &'a mut [u64],
+    target_base_counts: &'a mut [u64],
+    msi_base: usize,
+    msi_counts: &'a mut [MsiLocusCounts],
+    tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
+    builtin_fp_counts: Vec<SiteCounts>,
+    alt_store: TwoTierAltStore,
+    active_collector: ActiveRegionCollector,
+    on_core_target_reads: u64,
+    on_padded_only_reads: u64,
+    low_mapq_reads: u64,
+}
+
+/// Owned accumulators extracted from a `TargetShardState` once streaming completes (releasing all
+/// `&mut` slice borrows on `ProfileResult`).
+struct TargetShardOwned {
+    depth_overflow: FxHashMap<usize, u32>,
+    tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
+    builtin_fp_counts: Vec<SiteCounts>,
+    alt_store: TwoTierAltStore,
+    active_collector: ActiveRegionCollector,
+    on_core_target_reads: u64,
+    on_padded_only_reads: u64,
+    low_mapq_reads: u64,
+}
+
+impl<'a> TargetShardState<'a> {
+    fn into_owned(self) -> TargetShardOwned {
+        TargetShardOwned {
+            depth_overflow: self.depth_overflow,
+            tracked_sites: self.tracked_sites,
+            builtin_fp_counts: self.builtin_fp_counts,
+            alt_store: self.alt_store,
+            active_collector: self.active_collector,
+            on_core_target_reads: self.on_core_target_reads,
+            on_padded_only_reads: self.on_padded_only_reads,
+            low_mapq_reads: self.low_mapq_reads,
+        }
+    }
+
+    #[inline]
+    fn inc_depth(&mut self, d_idx: usize) {
+        let local = d_idx - self.depth_base;
+        let cur = self.target_depth[local];
+        if cur < u16::MAX {
+            self.target_depth[local] = cur + 1;
+        } else {
+            *self.depth_overflow.entry(d_idx).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn dec_depth(&mut self, d_idx: usize) {
+        let local = d_idx - self.depth_base;
+        if self.target_depth[local] == u16::MAX {
+            if let Some(ov) = self.depth_overflow.get_mut(&d_idx) {
+                if *ov > 0 {
+                    *ov -= 1;
+                    return;
+                }
+            }
+        }
+        self.target_depth[local] = self.target_depth[local].saturating_sub(1);
+    }
+
+    /// Branchless NEON/AVX2-vectorizable depth increment over `[d_start..d_start + q_slice.len())`
+    /// gated on `phred >= min_bq`, falling back to `inc_depth` only if any base hits `u16::MAX`.
+    #[inline]
+    fn inc_depth_span_by_qual(&mut self, d_start: usize, q_slice: &[u8], min_bq: u8) {
+        if q_slice.is_empty() || min_bq > 222 {
+            return;
+        }
+        let min_q_ascii = if min_bq == 0 { 0u8 } else { min_bq + 33 };
+        let local_start = d_start - self.depth_base;
+        let d_slice = &mut self.target_depth[local_start..local_start + q_slice.len()];
+        if d_slice.iter().copied().max().unwrap_or(0) < u16::MAX {
+            for (d, &q) in d_slice.iter_mut().zip(q_slice) {
+                *d += u16::from(q >= min_q_ascii);
+            }
+        } else {
+            for (k, &q) in q_slice.iter().enumerate() {
+                if q >= min_q_ascii {
+                    self.inc_depth(d_start + k);
+                }
+            }
+        }
+    }
+
+    /// Branchless NEON/AVX2-vectorizable depth increment for overlapping paired-end spans
+    /// gated on `max(q1, q2) >= min_bq`, with exact `u16::MAX` overflow fallback.
+    #[inline]
+    fn inc_depth_span_max_qual(&mut self, d_start: usize, q1: &[u8], q2: &[u8], min_bq: u8) {
+        let len = q1.len().min(q2.len());
+        if len == 0 || min_bq > 222 {
+            return;
+        }
+        let min_q_ascii = if min_bq == 0 { 0u8 } else { min_bq + 33 };
+        let local_start = d_start - self.depth_base;
+        let d_slice = &mut self.target_depth[local_start..local_start + len];
+        if d_slice.iter().copied().max().unwrap_or(0) < u16::MAX {
+            for ((d, &a), &b) in d_slice.iter_mut().zip(&q1[..len]).zip(&q2[..len]) {
+                *d += u16::from(a.max(b) >= min_q_ascii);
+            }
+        } else {
+            for (k, (&a, &b)) in q1[..len].iter().zip(&q2[..len]).enumerate() {
+                if a.max(b) >= min_q_ascii {
+                    self.inc_depth(d_start + k);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_target_shards<'a>(
+    idx: &MmapIndex,
+    part: &ShardPartition,
+    cfg: &ProfileConfig,
+    bg_tile_offsets: &[usize],
+    target_depth: &'a mut [u16],
+    bg_tiles: &'a mut [BgTileCounts],
+    target_read_counts: &'a mut [u64],
+    target_base_counts: &'a mut [u64],
+    msi_counts: &'a mut [MsiLocusCounts],
+    tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
+    builtin_fp_len: usize,
+) -> Vec<TargetShardState<'a>> {
+    let targets = idx.targets();
+    let num_targets = targets.len();
+    let msi_loci = idx.msi_loci();
+    let total_depth = target_depth.len();
+    let total_bg = bg_tiles.len();
+    let total_msi = msi_counts.len();
+
+    let mut shard_tracked: Vec<FxHashMap<u64, (u8, u8, TrackedSiteCounts)>> = (0..part.num_shards)
+        .map(|_| FxHashMap::default())
+        .collect();
+    if part.num_shards == 1 {
+        shard_tracked[0] = tracked_sites;
+    } else {
+        for (gkey, val) in tracked_sites {
+            let (cid, pos) = unpack_genomic_key(gkey);
+            let s = idx
+                .find_target_at(cid, pos)
+                .map_or(0, |tid| part.shard_for_target(tid));
+            shard_tracked[s].insert(gkey, val);
+        }
+    }
+
+    let alt_sub_shards = if part.num_shards > 1 {
+        4
+    } else {
+        ALT_SINGLETON_SHARDS
+    };
+    let shard_arena_limit = cfg.max_arena_bytes / part.num_shards.max(1);
+
+    let mut rem_depth = target_depth;
+    let mut rem_bg = bg_tiles;
+    let mut rem_rc = target_read_counts;
+    let mut rem_bc = target_base_counts;
+    let mut rem_msi = msi_counts;
+    let mut depth_cursor = 0usize;
+    let mut bg_cursor = 0usize;
+    let mut msi_cursor = 0usize;
+    let mut shards = Vec::with_capacity(part.num_shards);
+
+    for (s, tracked_map) in shard_tracked.into_iter().enumerate() {
+        let (t_start, t_end) = part.ranges[s];
+        let t_len = t_end - t_start;
+        let depth_end = if s + 1 == part.num_shards || t_end >= num_targets {
+            total_depth
+        } else {
+            targets[t_end].depth_offset as usize
+        };
+        let bg_end = if s + 1 == part.num_shards || t_end >= num_targets {
+            total_bg
+        } else {
+            bg_tile_offsets[t_end]
+        };
+        let msi_end = if s + 1 == part.num_shards || t_end >= num_targets {
+            total_msi
+        } else {
+            msi_loci.partition_point(|m| (m.target_id as usize) < t_end)
+        };
+
+        let (d_slice, rest_d) = rem_depth.split_at_mut(depth_end - depth_cursor);
+        rem_depth = rest_d;
+        let (b_slice, rest_b) = rem_bg.split_at_mut(bg_end - bg_cursor);
+        rem_bg = rest_b;
+        let (rc_slice, rest_rc) = rem_rc.split_at_mut(t_len);
+        rem_rc = rest_rc;
+        let (bc_slice, rest_bc) = rem_bc.split_at_mut(t_len);
+        rem_bc = rest_bc;
+        let (m_slice, rest_m) = rem_msi.split_at_mut(msi_end - msi_cursor);
+        rem_msi = rest_m;
+
+        let active_collector = ActiveRegionCollector::with_index_target_range_forced_probes_and_limit(
+            idx,
+            t_start,
+            t_end,
+            &cfg.forced_haplotypes,
+            shard_arena_limit,
+        );
+
+        shards.push(TargetShardState {
+            shard_idx: s,
+            target_start: t_start,
+            depth_base: depth_cursor,
+            target_depth: d_slice,
+            depth_overflow: FxHashMap::default(),
+            bg_tile_base: bg_cursor,
+            bg_tiles: b_slice,
+            target_read_counts: rc_slice,
+            target_base_counts: bc_slice,
+            msi_base: msi_cursor,
+            msi_counts: m_slice,
+            tracked_sites: tracked_map,
+            builtin_fp_counts: vec![SiteCounts::default(); builtin_fp_len],
+            alt_store: TwoTierAltStore::with_singleton_shards(alt_sub_shards),
+            active_collector,
+            on_core_target_reads: 0,
+            on_padded_only_reads: 0,
+            low_mapq_reads: 0,
+        });
+
+        depth_cursor = depth_end;
+        bg_cursor = bg_end;
+        msi_cursor = msi_end;
+    }
+
+    shards
+}
+
+/// Reusable sequential Stage-A merge buffers (dedup & shard worklist routing).
+struct PairedMergeScratch {
+    best_in_chunk: FxHashMap<u64, (usize, u32, u32, bool, bool)>,
+    skip_mask: Vec<u64>,
+    umi_members_by_chunk: Vec<FxHashMap<u64, UmiMemberList>>,
+}
+
+impl PairedMergeScratch {
+    fn new() -> Self {
+        Self {
+            best_in_chunk: FxHashMap::with_capacity_and_hasher(8192, Default::default()),
+            skip_mask: Vec::with_capacity(64),
+            umi_members_by_chunk: Vec::new(),
+        }
+    }
+}
+
+/// Zero-copy 12-byte dispatch handle pointing to one surviving fragment/mate inside `WavePayload`.
+#[derive(Copy, Clone)]
+struct ShardWorkItem {
+    chunk_idx: u16,
+    part_idx: u16,
+    item_idx: u16,
+    /// `0` = Concordant same-shard pair,
+    /// `1` = Concordant cross-shard R1 mate,
+    /// `2` = Concordant cross-shard R2 mate,
+    /// `3` = SingleMapped R1 mate,
+    /// `4` = SingleMapped R2 mate.
+    kind: u8,
+    frag_id: u32,
+}
+
+/// Immutable per-wave read + alignment payload shared read-only across target shard workers.
+struct WavePayload {
+    chunk_pool: Vec<PairedQualChunk>,
+    aligned_wave: Vec<AlignedChunkParts>,
+    umi_members_by_chunk: Vec<FxHashMap<u64, UmiMemberList>>,
 }
 
 struct TrackedSiteLookup {
@@ -616,8 +957,32 @@ impl TrackedSiteLookup {
     }
 
     #[inline]
-    fn span_has_any(&self, d_start: usize, d_end: usize) -> bool {
-        self.any_sites && tracked_span_has_any(&self.bitmap, d_start, d_end)
+    fn target_span_has_any(&self, target_id: u32, d_start: usize, d_end: usize) -> bool {
+        self.target_has_any(target_id) && tracked_span_has_any(&self.bitmap, d_start, d_end)
+    }
+
+    #[inline]
+    fn for_each_set_bit(&self, d_start: usize, d_end: usize, mut f: impl FnMut(usize)) {
+        if d_end <= d_start || self.bitmap.is_empty() {
+            return;
+        }
+        let b0 = d_start >> 3;
+        let b1 = ((d_end - 1) >> 3).min(self.bitmap.len().saturating_sub(1));
+        for (off, &b) in self.bitmap[b0..=b1].iter().enumerate() {
+            let mut byte = b;
+            if byte == 0 {
+                continue;
+            }
+            let base = (b0 + off) << 3;
+            while byte != 0 {
+                let tz = byte.trailing_zeros() as usize;
+                byte &= byte - 1;
+                let d_idx = base + tz;
+                if d_idx >= d_start && d_idx < d_end {
+                    f(d_idx);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -628,14 +993,15 @@ impl TrackedSiteLookup {
     #[inline]
     fn record_base(
         &self,
-        result: &mut ProfileResult,
+        tracked_sites: &mut FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
+        builtin_fp_counts: &mut [SiteCounts],
         chrom_id: u32,
         gpos: u32,
         base: u8,
         is_rc: bool,
     ) {
         let gkey = pack_genomic_key(chrom_id, gpos);
-        if let Some((t_ref, t_alt, counts)) = result.tracked_sites.get_mut(&gkey) {
+        if let Some((t_ref, t_alt, counts)) = tracked_sites.get_mut(&gkey) {
             if base == *t_ref {
                 counts.ref_cnt += 1;
             } else if base == *t_alt {
@@ -644,7 +1010,7 @@ impl TrackedSiteLookup {
                 counts.other_cnt += 1;
             }
         } else if let Some(&(fp_idx, t_ref, t_alt)) = self.builtin_fp_map.get(&gkey) {
-            let sc = &mut result.builtin_fp_counts[fp_idx];
+            let sc = &mut builtin_fp_counts[fp_idx];
             if base == t_ref {
                 if is_rc {
                     sc.ref_rev = sc.ref_rev.saturating_add(1);
@@ -662,13 +1028,15 @@ impl TrackedSiteLookup {
     }
 }
 
+type AlignedChunkParts = SmallVec<[Vec<AlignedPairRef>; 8]>;
+
 fn align_paired_wave(
     idx: &MmapIndex,
     active_chunks: &[PairedQualChunk],
     adapter_profile: &AdapterProfile,
     microbial_screen: Option<&MicrobialScreenIndex<'_>>,
     cfg: &ProfileConfig,
-) -> (Vec<Vec<AlignedPairRef>>, MicrobialAccum) {
+) -> (Vec<AlignedChunkParts>, MicrobialAccum) {
     let mut sub_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(active_chunks.len() * 8);
     for (ci, ch) in active_chunks.iter().enumerate() {
         let n = ch.len();
@@ -779,13 +1147,12 @@ fn align_paired_wave(
         })
         .collect();
 
-    let mut aligned_wave: Vec<Vec<AlignedPairRef>> = active_chunks
-        .iter()
-        .map(|ch| Vec::with_capacity(ch.len()))
+    let mut aligned_wave: Vec<AlignedChunkParts> = (0..active_chunks.len())
+        .map(|_| SmallVec::new())
         .collect();
     let mut wave_microbial = MicrobialAccum::new(num_taxa);
-    for (ci, mut part, local_m) in sub_results {
-        aligned_wave[ci].append(&mut part);
+    for (ci, part, local_m) in sub_results {
+        aligned_wave[ci].push(part);
         if let Some(m) = local_m {
             wave_microbial.merge_from(m);
         }
@@ -793,33 +1160,43 @@ fn align_paired_wave(
     (aligned_wave, wave_microbial)
 }
 
+/// Stage A of target-sharded paired merge: runs strictly sequentially in FASTQ order on the
+/// merge coordinator (dedup, UMI member grouping, global fragment/insert-size QC, microbial merge)
+/// and routes compact 12-byte `ShardWorkItem` handles into `worker_lists[w][local_s]`.
 #[allow(clippy::too_many_arguments)]
-fn merge_paired_wave(
-    idx: &MmapIndex,
-    msi_index: &MsiTargetIndex,
-    tracked_bitmap: &TrackedSiteLookup,
-    active_chunks: &[PairedQualChunk],
-    aligned_wave: Vec<Vec<AlignedPairRef>>,
+fn stage_a_dedup_and_route_wave(
+    part: &ShardPartition,
+    merge_workers: usize,
+    aligned_wave: &[AlignedChunkParts],
     wave_microbial: MicrobialAccum,
     store_umis: bool,
     cfg: &ProfileConfig,
     scratch: &mut PairedMergeScratch,
     deduper: &mut StreamingDeduper,
-    result: &mut ProfileResult,
-    alt_store: &mut TwoTierAltStore,
-    active_collector: &mut ActiveRegionCollector,
+    qc: &mut StreamQcStats,
+    microbial_accum: &mut MicrobialAccum,
+    worker_lists: &mut [Vec<Vec<ShardWorkItem>>],
 ) {
-    result.microbial_accum.merge_from(wave_microbial);
-    for (ci, chunk_vec) in aligned_wave.into_iter().enumerate() {
-        scratch.best_in_chunk.clear();
-        if store_umis {
-            scratch.umi_members.clear();
+    microbial_accum.merge_from(wave_microbial);
+    if store_umis {
+        if scratch.umi_members_by_chunk.len() < aligned_wave.len() {
+            scratch
+                .umi_members_by_chunk
+                .resize_with(aligned_wave.len(), FxHashMap::default);
         }
+        for m in &mut scratch.umi_members_by_chunk[..aligned_wave.len()] {
+            m.clear();
+        }
+    }
+
+    for (ci, chunk_parts) in aligned_wave.iter().enumerate() {
+        let chunk_len: usize = chunk_parts.iter().map(|p| p.len()).sum();
+        scratch.best_in_chunk.clear();
         if cfg.dedup {
-            let mask_words = chunk_vec.len().div_ceil(64);
+            let mask_words = chunk_len.div_ceil(64);
             scratch.skip_mask.clear();
             scratch.skip_mask.resize(mask_words, 0);
-            for (ri, item) in chunk_vec.iter().enumerate() {
+            for (ri, item) in chunk_parts.iter().flat_map(|p| p.iter()).enumerate() {
                 if let AlignedPairRef::Concordant {
                     rec_idx,
                     dedup_key,
@@ -838,12 +1215,14 @@ fn merge_paired_wave(
                             );
                         }
                         Some(cur) => {
-                            if has_umi {
-                                let list = scratch.umi_members.entry(dedup_key).or_insert_with(|| {
-                                    let mut sv = SmallVec::new();
-                                    sv.push((cur.2, cur.3, cur.4));
-                                    sv
-                                });
+                            if has_umi && store_umis {
+                                let list = scratch.umi_members_by_chunk[ci]
+                                    .entry(dedup_key)
+                                    .or_insert_with(|| {
+                                        let mut sv = SmallVec::new();
+                                        sv.push((cur.2, cur.3, cur.4));
+                                        sv
+                                    });
                                 if list.len() < 16 {
                                     list.push((rec_idx, r1.is_rc, r2.is_rc));
                                 }
@@ -864,54 +1243,197 @@ fn merge_paired_wave(
                 }
             }
         }
+
+        let mut ri = 0usize;
+        for (pi, part_vec) in chunk_parts.iter().enumerate() {
+            for (ii, item) in part_vec.iter().enumerate() {
+                qc.total_fragments += 1;
+                qc.total_reads += 2;
+                // Derive frag_id directly from the 1-based fragment ordinal so upstream
+                // SingleMapped <-> Concordant changes never shift downstream fragment IDs.
+                let frag_id = (qc.total_fragments as u32).max(1);
+                match item {
+                    AlignedPairRef::Concordant {
+                        trim_flags,
+                        dedup_key,
+                        has_umi,
+                        r1,
+                        r2,
+                        insert_size,
+                        ..
+                    } => {
+                        if (*trim_flags & 1) != 0 {
+                            qc.adapter_trimmed_fragments += 1;
+                        }
+                        if (*trim_flags & 2) != 0 {
+                            qc.polyg_trimmed_fragments += 1;
+                        }
+                        qc.mapped_fragments += 1;
+                        qc.concordant_pairs += 1;
+                        if cfg.dedup {
+                            if ((scratch.skip_mask[ri >> 6] >> (ri & 63)) & 1) != 0 {
+                                deduper.record_skipped_duplicate(*has_umi);
+                                ri += 1;
+                                continue;
+                            }
+                            if !deduper.accept(*dedup_key, *has_umi) {
+                                ri += 1;
+                                continue;
+                            }
+                        }
+                        let ins_bin = (*insert_size as usize).min(1200);
+                        qc.insert_hist[ins_bin] += 1;
+
+                        let s1 = part.shard_for_target(r1.target_id);
+                        let s2 = part.shard_for_target(r2.target_id);
+                        if s1 == s2 {
+                            let w = s1 % merge_workers;
+                            worker_lists[w][s1 / merge_workers].push(ShardWorkItem {
+                                chunk_idx: ci as u16,
+                                part_idx: pi as u16,
+                                item_idx: ii as u16,
+                                kind: 0,
+                                frag_id,
+                            });
+                        } else {
+                            let w1 = s1 % merge_workers;
+                            worker_lists[w1][s1 / merge_workers].push(ShardWorkItem {
+                                chunk_idx: ci as u16,
+                                part_idx: pi as u16,
+                                item_idx: ii as u16,
+                                kind: 1,
+                                frag_id,
+                            });
+                            let w2 = s2 % merge_workers;
+                            worker_lists[w2][s2 / merge_workers].push(ShardWorkItem {
+                                chunk_idx: ci as u16,
+                                part_idx: pi as u16,
+                                item_idx: ii as u16,
+                                kind: 2,
+                                frag_id,
+                            });
+                        }
+                    }
+                    AlignedPairRef::SingleMapped {
+                        trim_flags,
+                        has_umi,
+                        r1,
+                        r2,
+                        ..
+                    } => {
+                        if (*trim_flags & 1) != 0 {
+                            qc.adapter_trimmed_fragments += 1;
+                        }
+                        if (*trim_flags & 2) != 0 {
+                            qc.polyg_trimmed_fragments += 1;
+                        }
+                        qc.mapped_fragments += 1;
+                        let accepted_frag = if !cfg.dedup {
+                            true
+                        } else {
+                            let frag_key = match (r1, r2) {
+                                (Some((k1, _, _)), Some((k2, _, _))) => {
+                                    k1.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k2.rotate_left(17)
+                                }
+                                (Some((k1, _, _)), None) => *k1,
+                                (None, Some((k2, _, _))) => *k2,
+                                (None, None) => 0,
+                            };
+                            deduper.accept(frag_key, *has_umi)
+                        };
+                        if accepted_frag {
+                            if let Some((_, _, a1)) = r1 {
+                                let s1 = part.shard_for_target(a1.target_id);
+                                let w1 = s1 % merge_workers;
+                                worker_lists[w1][s1 / merge_workers].push(ShardWorkItem {
+                                    chunk_idx: ci as u16,
+                                    part_idx: pi as u16,
+                                    item_idx: ii as u16,
+                                    kind: 3,
+                                    frag_id,
+                                });
+                            }
+                            if let Some((_, _, a2)) = r2 {
+                                let s2 = part.shard_for_target(a2.target_id);
+                                let w2 = s2 % merge_workers;
+                                let f2 = (frag_id ^ (1u32 << 31)).max(1);
+                                worker_lists[w2][s2 / merge_workers].push(ShardWorkItem {
+                                    chunk_idx: ci as u16,
+                                    part_idx: pi as u16,
+                                    item_idx: ii as u16,
+                                    kind: 4,
+                                    frag_id: f2,
+                                });
+                            }
+                        }
+                    }
+                    AlignedPairRef::OffTargetDecoy { trim_flags } => {
+                        if (*trim_flags & 1) != 0 {
+                            qc.adapter_trimmed_fragments += 1;
+                        }
+                        if (*trim_flags & 2) != 0 {
+                            qc.polyg_trimmed_fragments += 1;
+                        }
+                        qc.off_target_decoy_fragments += 1;
+                    }
+                    AlignedPairRef::Unmapped { trim_flags } => {
+                        if (*trim_flags & 1) != 0 {
+                            qc.adapter_trimmed_fragments += 1;
+                        }
+                        if (*trim_flags & 2) != 0 {
+                            qc.polyg_trimmed_fragments += 1;
+                        }
+                        qc.unmapped_fragments += 1;
+                    }
+                }
+                ri += 1;
+            }
+        }
+    }
+}
+
+/// Stage B of target-sharded paired merge: executes all routed pileup, tracked-SNP, active-region,
+/// and MSI updates for one disjoint target shard with zero locking and zero read cloning.
+#[allow(clippy::too_many_arguments)]
+fn process_shard_worklist(
+    idx: &MmapIndex,
+    msi_index: &MsiTargetIndex,
+    tracked_bitmap: &TrackedSiteLookup,
+    bg_tile_offsets: &[usize],
+    active_chunks: &[PairedQualChunk],
+    aligned_wave: &[AlignedChunkParts],
+    umi_members_by_chunk: &[FxHashMap<u64, UmiMemberList>],
+    list: &[ShardWorkItem],
+    cfg: &ProfileConfig,
+    shard: &mut TargetShardState<'_>,
+    scratch: &mut ShardScratch,
+) {
+    for &wi in list {
+        let ci = wi.chunk_idx as usize;
         let ch = &active_chunks[ci];
-        for (ri, item) in chunk_vec.into_iter().enumerate() {
-            result.qc.total_fragments += 1;
-            result.qc.total_reads += 2;
-            // Derive frag_id directly from the 1-based fragment ordinal so upstream
-            // SingleMapped <-> Concordant changes never shift downstream fragment IDs.
-            let frag_id = (result.qc.total_fragments as u32).max(1);
-            match item {
-                AlignedPairRef::Concordant {
+        let item = &aligned_wave[ci][wi.part_idx as usize][wi.item_idx as usize];
+        let frag_id = wi.frag_id;
+        match wi.kind {
+            0 => {
+                if let AlignedPairRef::Concordant {
                     rec_idx,
                     r1_len,
                     r2_len,
-                    trim_flags,
                     dedup_key,
                     has_umi,
                     r1,
                     r2,
-                    insert_size,
                     is_f1r2,
                     ..
-                } => {
-                    if (trim_flags & 1) != 0 {
-                        result.qc.adapter_trimmed_fragments += 1;
-                    }
-                    if (trim_flags & 2) != 0 {
-                        result.qc.polyg_trimmed_fragments += 1;
-                    }
-                    result.qc.mapped_fragments += 1;
-                    result.qc.concordant_pairs += 1;
-                    if cfg.dedup {
-                        if ((scratch.skip_mask[ri >> 6] >> (ri & 63)) & 1) != 0 {
-                            deduper.record_skipped_duplicate(has_umi);
-                            continue;
-                        }
-                        if !deduper.accept(dedup_key, has_umi) {
-                            continue;
-                        }
-                    }
-                    let ins_bin = (insert_size as usize).min(1200);
-                    result.qc.insert_hist[ins_bin] += 1;
-
-                    let idx_u = rec_idx as usize;
+                } = item
+                {
+                    let idx_u = *rec_idx as usize;
                     let raw_s1 = ch.r1.seq(idx_u);
                     let raw_q1 = ch.r1.qual(idx_u);
                     let raw_s2 = ch.r2.seq(idx_u);
                     let raw_q2 = ch.r2.qual(idx_u);
-                    let l1 = (r1_len as usize).min(raw_s1.len());
-                    let l2 = (r2_len as usize).min(raw_s2.len());
+                    let l1 = (*r1_len as usize).min(raw_s1.len());
+                    let l2 = (*r2_len as usize).min(raw_s2.len());
                     let s1_slice = &raw_s1[..l1];
                     let q1_slice = &raw_q1[..l1];
                     let s2_slice = &raw_s2[..l2];
@@ -922,7 +1444,7 @@ fn merge_paired_wave(
                     // active-region supporting ref storage, or MSI measurement (100% bit-identical!).
                     let low_mapq_both = r1.mapq < cfg.min_mapq && r2.mapq < cfg.min_mapq;
                     let can_skip_seq_orient = low_mapq_both
-                        || (!has_umi
+                        || (!*has_umi
                             && r1.mismatches == 0
                             && r2.mismatches == 0
                             && r1.indels == 0
@@ -935,12 +1457,12 @@ fn merge_paired_wave(
                             && !tracked_bitmap.target_has_any(r2.target_id)
                             && msi_index.loci_for(r1.target_id).is_empty()
                             && msi_index.loci_for(r2.target_id).is_empty()
-                            && !active_collector.may_need_supporting_ref_read(
+                            && !shard.active_collector.may_need_supporting_ref_read(
                                 r1.target_id,
                                 r1.local_start,
                                 r1.ref_len,
                             )
-                            && !active_collector.may_need_supporting_ref_read(
+                            && !shard.active_collector.may_need_supporting_ref_read(
                                 r2.target_id,
                                 r2.local_start,
                                 r2.ref_len,
@@ -973,19 +1495,50 @@ fn merge_paired_wave(
                             idx,
                             msi_index,
                             tracked_bitmap,
+                            bg_tile_offsets,
                             frag_id,
-                            &r1,
+                            r1,
                             s1_slice,
                             oq1,
-                            &r2,
+                            r2,
                             s2_slice,
                             oq2,
-                            is_f1r2,
+                            *is_f1r2,
                             cfg,
                             &mut scratch.merge_ref_buf,
-                            result,
-                            alt_store,
-                            active_collector,
+                            shard,
+                        );
+                    } else if !*has_umi {
+                        let (os1, oq1) = orient_read_ref(
+                            s1_slice,
+                            q1_slice,
+                            r1.is_rc,
+                            &mut scratch.oriented_r1_seq,
+                            &mut scratch.oriented_r1_qual,
+                        );
+                        let (os2, oq2) = orient_read_ref(
+                            s2_slice,
+                            q2_slice,
+                            r2.is_rc,
+                            &mut scratch.oriented_r2_seq,
+                            &mut scratch.oriented_r2_qual,
+                        );
+                        accumulate_paired_into_pileup(
+                            idx,
+                            msi_index,
+                            tracked_bitmap,
+                            bg_tile_offsets,
+                            frag_id,
+                            r1,
+                            os1,
+                            oq1,
+                            r2,
+                            os2,
+                            oq2,
+                            *is_f1r2,
+                            cfg,
+                            &mut scratch.merge_ref_buf,
+                            shard,
                         );
                     } else {
                         orient_read(
@@ -1002,88 +1555,197 @@ fn merge_paired_wave(
                             &mut scratch.oriented_r2_seq,
                             &mut scratch.oriented_r2_qual,
                         );
-                        if has_umi {
-                            if let Some(members) = scratch.umi_members.get(&dedup_key) {
-                                apply_umi_base_consensus(
-                                    &ch.r1,
-                                    members,
-                                    true,
-                                    cfg.min_bq,
-                                    &scratch.oriented_r1_seq,
-                                    &mut scratch.oriented_r1_qual,
-                                    &mut scratch.tmp_umi_seq,
-                                    &mut scratch.tmp_umi_qual,
-                                );
-                                apply_umi_base_consensus(
-                                    &ch.r2,
-                                    members,
-                                    false,
-                                    cfg.min_bq,
-                                    &scratch.oriented_r2_seq,
-                                    &mut scratch.oriented_r2_qual,
-                                    &mut scratch.tmp_umi_seq,
-                                    &mut scratch.tmp_umi_qual,
-                                );
-                            }
+                        if let Some(members) =
+                            umi_members_by_chunk.get(ci).and_then(|m| m.get(dedup_key))
+                        {
+                            apply_umi_base_consensus(
+                                &ch.r1,
+                                members,
+                                true,
+                                cfg.min_bq,
+                                &scratch.oriented_r1_seq,
+                                &mut scratch.oriented_r1_qual,
+                                &mut scratch.tmp_umi_seq,
+                                &mut scratch.tmp_umi_qual,
+                            );
+                            apply_umi_base_consensus(
+                                &ch.r2,
+                                members,
+                                false,
+                                cfg.min_bq,
+                                &scratch.oriented_r2_seq,
+                                &mut scratch.oriented_r2_qual,
+                                &mut scratch.tmp_umi_seq,
+                                &mut scratch.tmp_umi_qual,
+                            );
                         }
-
                         accumulate_paired_into_pileup(
                             idx,
                             msi_index,
                             tracked_bitmap,
+                            bg_tile_offsets,
                             frag_id,
-                            &r1,
+                            r1,
                             &scratch.oriented_r1_seq,
                             &scratch.oriented_r1_qual,
-                            &r2,
+                            r2,
                             &scratch.oriented_r2_seq,
                             &scratch.oriented_r2_qual,
-                            is_f1r2,
+                            *is_f1r2,
                             cfg,
                             &mut scratch.merge_ref_buf,
-                            result,
-                            alt_store,
-                            active_collector,
+                            shard,
                         );
                     }
                 }
-                AlignedPairRef::SingleMapped {
+            }
+            1 | 2 => {
+                if let AlignedPairRef::Concordant {
                     rec_idx,
                     r1_len,
                     r2_len,
-                    trim_flags,
+                    dedup_key,
                     has_umi,
                     r1,
                     r2,
-                } => {
-                    if (trim_flags & 1) != 0 {
-                        result.qc.adapter_trimmed_fragments += 1;
-                    }
-                    if (trim_flags & 2) != 0 {
-                        result.qc.polyg_trimmed_fragments += 1;
-                    }
-                    result.qc.mapped_fragments += 1;
-                    let idx_u = rec_idx as usize;
-                    let accepted_frag = if !cfg.dedup {
-                        true
+                    is_f1r2,
+                    ..
+                } = item
+                {
+                    let is_r1 = wi.kind == 1;
+                    let (aln, rlen, qchunk) = if is_r1 {
+                        (r1, *r1_len as usize, &ch.r1)
                     } else {
-                        let frag_key = match (&r1, &r2) {
-                            (Some((k1, _, _)), Some((k2, _, _))) => {
-                                k1.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k2.rotate_left(17)
-                            }
-                            (Some((k1, _, _)), None) => *k1,
-                            (None, Some((k2, _, _))) => *k2,
-                            (None, None) => 0,
-                        };
-                        deduper.accept(frag_key, has_umi)
+                        (r2, *r2_len as usize, &ch.r2)
                     };
-                    if accepted_frag {
-                        if let Some((_, _, a1)) = r1 {
-                            let l1 = (r1_len as usize).min(ch.r1.seq(idx_u).len());
-                            orient_read(
-                                &ch.r1.seq(idx_u)[..l1],
-                                &ch.r1.qual(idx_u)[..l1],
-                                a1.is_rc,
+                    let idx_u = *rec_idx as usize;
+                    let raw_s = qchunk.seq(idx_u);
+                    let raw_q = qchunk.qual(idx_u);
+                    let l = rlen.min(raw_s.len());
+                    let s_slice = &raw_s[..l];
+                    let q_slice = &raw_q[..l];
+                    if aln.mapq < cfg.min_mapq {
+                        accumulate_single_into_pileup(
+                            idx,
+                            msi_index,
+                            tracked_bitmap,
+                            bg_tile_offsets,
+                            frag_id,
+                            aln,
+                            s_slice,
+                            q_slice,
+                            *is_f1r2,
+                            true,
+                            cfg,
+                            &mut scratch.merge_ref_buf,
+                            shard,
+                        );
+                    } else if !*has_umi {
+                        let (os, oq) = orient_read_ref(
+                            s_slice,
+                            q_slice,
+                            aln.is_rc,
+                            &mut scratch.oriented_r1_seq,
+                            &mut scratch.oriented_r1_qual,
+                        );
+                        accumulate_single_into_pileup(
+                            idx,
+                            msi_index,
+                            tracked_bitmap,
+                            bg_tile_offsets,
+                            frag_id,
+                            aln,
+                            os,
+                            oq,
+                            *is_f1r2,
+                            true,
+                            cfg,
+                            &mut scratch.merge_ref_buf,
+                            shard,
+                        );
+                    } else {
+                        orient_read(
+                            s_slice,
+                            q_slice,
+                            aln.is_rc,
+                            &mut scratch.oriented_r1_seq,
+                            &mut scratch.oriented_r1_qual,
+                        );
+                        if let Some(members) =
+                            umi_members_by_chunk.get(ci).and_then(|m| m.get(dedup_key))
+                        {
+                            apply_umi_base_consensus(
+                                qchunk,
+                                members,
+                                is_r1,
+                                cfg.min_bq,
+                                &scratch.oriented_r1_seq,
+                                &mut scratch.oriented_r1_qual,
+                                &mut scratch.tmp_umi_seq,
+                                &mut scratch.tmp_umi_qual,
+                            );
+                        }
+                        accumulate_single_into_pileup(
+                            idx,
+                            msi_index,
+                            tracked_bitmap,
+                            bg_tile_offsets,
+                            frag_id,
+                            aln,
+                            &scratch.oriented_r1_seq,
+                            &scratch.oriented_r1_qual,
+                            *is_f1r2,
+                            true,
+                            cfg,
+                            &mut scratch.merge_ref_buf,
+                            shard,
+                        );
+                    }
+                }
+            }
+            3 | 4 => {
+                if let AlignedPairRef::SingleMapped {
+                    rec_idx,
+                    r1_len,
+                    r2_len,
+                    r1,
+                    r2,
+                    ..
+                } = item
+                {
+                    let (aln_opt, rlen, qchunk) = if wi.kind == 3 {
+                        (r1.as_ref().map(|x| &x.2), *r1_len as usize, &ch.r1)
+                    } else {
+                        (r2.as_ref().map(|x| &x.2), *r2_len as usize, &ch.r2)
+                    };
+                    if let Some(aln) = aln_opt {
+                        let idx_u = *rec_idx as usize;
+                        let raw_s = qchunk.seq(idx_u);
+                        let raw_q = qchunk.qual(idx_u);
+                        let l = rlen.min(raw_s.len());
+                        let s_slice = &raw_s[..l];
+                        let q_slice = &raw_q[..l];
+                        if aln.mapq < cfg.min_mapq {
+                            accumulate_single_into_pileup(
+                                idx,
+                                msi_index,
+                                tracked_bitmap,
+                                bg_tile_offsets,
+                                frag_id,
+                                aln,
+                                s_slice,
+                                q_slice,
+                                false,
+                                false,
+                                cfg,
+                                &mut scratch.merge_ref_buf,
+                                shard,
+                            );
+                        } else {
+                            let (os, oq) = orient_read_ref(
+                                s_slice,
+                                q_slice,
+                                aln.is_rc,
                                 &mut scratch.oriented_r1_seq,
                                 &mut scratch.oriented_r1_qual,
                             );
@@ -1091,67 +1753,22 @@ fn merge_paired_wave(
                                 idx,
                                 msi_index,
                                 tracked_bitmap,
+                                bg_tile_offsets,
                                 frag_id,
-                                &a1,
-                                &scratch.oriented_r1_seq,
-                                &scratch.oriented_r1_qual,
+                                aln,
+                                os,
+                                oq,
                                 false,
                                 false,
                                 cfg,
                                 &mut scratch.merge_ref_buf,
-                                result,
-                                alt_store,
-                                active_collector,
-                            );
-                        }
-                        if let Some((_, _, a2)) = r2 {
-                            let l2 = (r2_len as usize).min(ch.r2.seq(idx_u).len());
-                            orient_read(
-                                &ch.r2.seq(idx_u)[..l2],
-                                &ch.r2.qual(idx_u)[..l2],
-                                a2.is_rc,
-                                &mut scratch.oriented_r2_seq,
-                                &mut scratch.oriented_r2_qual,
-                            );
-                            let f2 = (frag_id ^ (1u32 << 31)).max(1);
-                            accumulate_single_into_pileup(
-                                idx,
-                                msi_index,
-                                tracked_bitmap,
-                                f2,
-                                &a2,
-                                &scratch.oriented_r2_seq,
-                                &scratch.oriented_r2_qual,
-                                false,
-                                false,
-                                cfg,
-                                &mut scratch.merge_ref_buf,
-                                result,
-                                alt_store,
-                                active_collector,
+                                shard,
                             );
                         }
                     }
-                }
-                AlignedPairRef::OffTargetDecoy { trim_flags } => {
-                    if (trim_flags & 1) != 0 {
-                        result.qc.adapter_trimmed_fragments += 1;
-                    }
-                    if (trim_flags & 2) != 0 {
-                        result.qc.polyg_trimmed_fragments += 1;
-                    }
-                    result.qc.off_target_decoy_fragments += 1;
-                }
-                AlignedPairRef::Unmapped { trim_flags } => {
-                    if (trim_flags & 1) != 0 {
-                        result.qc.adapter_trimmed_fragments += 1;
-                    }
-                    if (trim_flags & 2) != 0 {
-                        result.qc.polyg_trimmed_fragments += 1;
-                    }
-                    result.qc.unmapped_fragments += 1;
                 }
             }
+            _ => {}
         }
     }
 }
@@ -1257,7 +1874,7 @@ pub fn run_single_pass_profile(
             }
         }
     } else if ann.is_none() && cfg.enable_builtin_qc {
-        // Default zero-setup built-in GRCh38 DepMap FP tracking (2,000 SNPs; 0 active on non-human/toy chroms).
+        // Default zero-setup built-in GRCh38 DepMap FP tracking (4,000 SNPs; 0 active on non-human/toy chroms).
         let panel = builtin_depmap_panel();
         builtin_fp_counts = vec![SiteCounts::default(); panel.num_fp_sites()];
         for (fi, fp) in panel.fp_snps().iter().enumerate() {
@@ -1314,13 +1931,7 @@ pub fn run_single_pass_profile(
         },
     };
 
-    let mut alt_store = TwoTierAltStore::default();
     let mut deduper = StreamingDeduper::new(cfg.dedup);
-    let mut active_collector = ActiveRegionCollector::with_index_forced_probes_and_limit(
-        idx,
-        &cfg.forced_haplotypes,
-        cfg.max_arena_bytes,
-    );
     let is_paired = cfg.r2.is_some() || cfg.interleaved;
     let store_umis = cfg.umi_mode != UmiMode::None;
 
@@ -1329,44 +1940,75 @@ pub fn run_single_pass_profile(
     let mut t_merge = std::time::Duration::ZERO;
     let mut next_report_frags: u64 = 2_000_000;
 
+    let builtin_fp_len = result.builtin_fp_counts.len();
+    let mut owned_shards: Vec<TargetShardOwned> = Vec::new();
+
     if is_paired {
         let mut reader = if cfg.interleaved {
             PairedFastqReader::open_interleaved(&cfg.r1, cfg.umi_mode)?
         } else {
             PairedFastqReader::open_separate(&cfg.r1, cfg.r2.as_ref().unwrap(), cfg.umi_mode)?
         };
+        let part = ShardPartition::build(idx);
+        let tracked_initial = std::mem::take(&mut result.tracked_sites);
+        let bg_offsets_ref = &result.bg_tile_offsets;
+        let mut shards = build_target_shards(
+            idx,
+            &part,
+            cfg,
+            bg_offsets_ref,
+            &mut result.target_depth,
+            &mut result.bg_tiles,
+            &mut result.target_read_counts,
+            &mut result.target_base_counts,
+            &mut result.msi_counts,
+            tracked_initial,
+            builtin_fp_len,
+        );
+
         // 3-stage wave pipeline (when `-t >= 2`): dedicated reader thread prefetches/gunzips
         // wave N+1, Rayon aligns wave N in 512-pair work-stealing sub-chunks, and a dedicated
-        // consumer thread merges wave N-1 in strict sequential order (100% bit-identical across -t!).
+        // merge stage runs sequential Stage-A dedup/routing + target-sharded parallel Stage-B
+        // pileup across `merge_workers` persistent shard threads (100% bit-identical across -t!).
         let wave_chunks = cfg.chunks_per_wave.clamp(4, 8);
         let chunk_size = cfg.chunk_size;
-        let use_merge_thread = rayon::current_num_threads() >= 2;
+        let rayon_threads = rayon::current_num_threads().max(1);
+        let use_merge_thread = rayon_threads >= 2;
+        let merge_workers: usize = if !use_merge_thread || part.num_shards <= 1 || rayon_threads < 4 {
+            1
+        } else if rayon_threads < 8 {
+            2
+        } else if rayon_threads < 16 {
+            4
+        } else {
+            8
+        }
+        .min(part.num_shards);
         let mut wave0_adapter_profile: Option<AdapterProfile> = None;
 
         let pipe_res: Result<()> = if use_merge_thread {
             struct MergeWaveMsg {
                 chunk_pool: Vec<PairedQualChunk>,
-                filled: usize,
-                aligned_wave: Vec<Vec<AlignedPairRef>>,
+                aligned_wave: Vec<AlignedChunkParts>,
                 wave_microbial: MicrobialAccum,
                 snap_io: std::time::Duration,
                 snap_align: std::time::Duration,
             }
-            let result_ref = &mut result;
-            let alt_store_ref = &mut alt_store;
+            let qc_ref = &mut result.qc;
+            let microbial_ref = &mut result.microbial_accum;
             let deduper_ref = &mut deduper;
-            let active_collector_ref = &mut active_collector;
             let t_merge_ref = &mut t_merge;
             let next_report_ref = &mut next_report_frags;
+            let owned_out_ref = &mut owned_shards;
             let msi_ref = &msi_index;
             let tracked_ref = &tracked_bitmap;
 
             std::thread::scope(|scope| {
-                let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<PairedQualChunk>>(3);
+                let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<PairedQualChunk>>(4);
                 let (ready_tx, ready_rx) =
                     std::sync::mpsc::sync_channel::<Result<(Vec<PairedQualChunk>, usize)>>(2);
-                let (merge_tx, merge_rx) = std::sync::mpsc::sync_channel::<MergeWaveMsg>(1);
-                for _ in 0..3 {
+                let (merge_tx, merge_rx) = std::sync::mpsc::sync_channel::<MergeWaveMsg>(2);
+                for _ in 0..4 {
                     let pool: Vec<PairedQualChunk> = (0..wave_chunks)
                         .map(|_| PairedQualChunk::with_capacity(chunk_size, store_umis))
                         .collect();
@@ -1406,46 +2048,233 @@ pub fn run_single_pass_profile(
 
                 scope.spawn(move || {
                     let mut mscratch = PairedMergeScratch::new();
-                    while let Ok(msg) = merge_rx.recv() {
-                        let MergeWaveMsg {
-                            chunk_pool,
-                            filled,
-                            aligned_wave,
-                            wave_microbial,
-                            snap_io,
-                            snap_align,
-                        } = msg;
-                        let t2 = std::time::Instant::now();
-                        merge_paired_wave(
-                            idx,
-                            msi_ref,
-                            tracked_ref,
-                            &chunk_pool[..filled],
-                            aligned_wave,
-                            wave_microbial,
-                            store_umis,
-                            cfg,
-                            &mut mscratch,
-                            deduper_ref,
-                            result_ref,
-                            alt_store_ref,
-                            active_collector_ref,
-                        );
-                        *t_merge_ref += t2.elapsed();
-                        let _ = free_tx.send(chunk_pool);
-                        if result_ref.qc.total_fragments >= *next_report_ref {
-                            eprintln!(
-                                "[spurfowl stream] {}M frags | io={:.2}s align={:.2}s merge={:.2}s | mapped={:.1}% decoy={:.1}% unmapped={:.1}%",
-                                result_ref.qc.total_fragments / 1_000_000,
-                                snap_io.as_secs_f64(),
-                                snap_align.as_secs_f64(),
-                                t_merge_ref.as_secs_f64(),
-                                100.0 * result_ref.qc.mapped_fragments as f64 / result_ref.qc.total_fragments.max(1) as f64,
-                                100.0 * result_ref.qc.off_target_decoy_fragments as f64 / result_ref.qc.total_fragments.max(1) as f64,
-                                100.0 * result_ref.qc.unmapped_fragments as f64 / result_ref.qc.total_fragments.max(1) as f64,
+                    if merge_workers <= 1 {
+                        let mut shard_scratch = ShardScratch::new();
+                        let mut worker_lists: Vec<Vec<Vec<ShardWorkItem>>> = vec![
+                            (0..part.num_shards)
+                                .map(|_| Vec::with_capacity(4096))
+                                .collect(),
+                        ];
+                        while let Ok(msg) = merge_rx.recv() {
+                            let MergeWaveMsg {
+                                chunk_pool,
+                                aligned_wave,
+                                wave_microbial,
+                                snap_io,
+                                snap_align,
+                            } = msg;
+                            let t2 = std::time::Instant::now();
+                            stage_a_dedup_and_route_wave(
+                                &part,
+                                1,
+                                &aligned_wave,
+                                wave_microbial,
+                                store_umis,
+                                cfg,
+                                &mut mscratch,
+                                deduper_ref,
+                                qc_ref,
+                                microbial_ref,
+                                &mut worker_lists,
                             );
-                            *next_report_ref += 2_000_000;
+                            for (shard, list) in shards.iter_mut().zip(worker_lists[0].iter_mut()) {
+                                process_shard_worklist(
+                                    idx,
+                                    msi_ref,
+                                    tracked_ref,
+                                    bg_offsets_ref,
+                                    &chunk_pool,
+                                    &aligned_wave,
+                                    &mscratch.umi_members_by_chunk,
+                                    list,
+                                    cfg,
+                                    shard,
+                                    &mut shard_scratch,
+                                );
+                                list.clear();
+                            }
+                            *t_merge_ref += t2.elapsed();
+                            let _ = free_tx.send(chunk_pool);
+                            if qc_ref.total_fragments >= *next_report_ref {
+                                eprintln!(
+                                    "[spurfowl stream] {}M frags | io={:.2}s align={:.2}s merge={:.2}s | mapped={:.1}% decoy={:.1}% unmapped={:.1}%",
+                                    qc_ref.total_fragments / 1_000_000,
+                                    snap_io.as_secs_f64(),
+                                    snap_align.as_secs_f64(),
+                                    t_merge_ref.as_secs_f64(),
+                                    100.0 * qc_ref.mapped_fragments as f64 / qc_ref.total_fragments.max(1) as f64,
+                                    100.0 * qc_ref.off_target_decoy_fragments as f64 / qc_ref.total_fragments.max(1) as f64,
+                                    100.0 * qc_ref.unmapped_fragments as f64 / qc_ref.total_fragments.max(1) as f64,
+                                );
+                                *next_report_ref += 2_000_000;
+                            }
                         }
+                        *owned_out_ref = shards.into_iter().map(TargetShardState::into_owned).collect();
+                    } else {
+                        // Interleaved worker assignment (`w = s % merge_workers`) balances early
+                        // and late chromosomes evenly across persistent shard workers.
+                        let mut worker_shards: Vec<Vec<TargetShardState<'_>>> = (0..merge_workers)
+                            .map(|_| Vec::new())
+                            .collect();
+                        for shard in shards {
+                            let w = shard.shard_idx % merge_workers;
+                            worker_shards[w].push(shard);
+                        }
+                        let mut worker_lists: Vec<Vec<Vec<ShardWorkItem>>> = worker_shards
+                            .iter()
+                            .map(|ws| {
+                                ws.iter()
+                                    .map(|_| Vec::with_capacity(4096))
+                                    .collect()
+                            })
+                            .collect();
+                        let mut ws_iter = worker_shards.into_iter();
+                        let mut worker0_shards = ws_iter.next().unwrap_or_default();
+                        let mut worker0_scratch = ShardScratch::new();
+
+                        let mut finished_shards: Vec<(usize, TargetShardOwned)> =
+                            Vec::with_capacity(part.num_shards);
+
+                        std::thread::scope(|mscope| {
+                            type HelperWork = (Arc<WavePayload>, Vec<Vec<ShardWorkItem>>);
+                            let mut helper_txs = Vec::with_capacity(merge_workers - 1);
+                            let mut helper_acks = Vec::with_capacity(merge_workers - 1);
+                            let mut helper_handles = Vec::with_capacity(merge_workers - 1);
+
+                            for mut my_shards in ws_iter {
+                                let (wtx, wrx) = std::sync::mpsc::sync_channel::<HelperWork>(1);
+                                let (atx, arx) =
+                                    std::sync::mpsc::sync_channel::<Vec<Vec<ShardWorkItem>>>(1);
+                                helper_txs.push(wtx);
+                                helper_acks.push(arx);
+                                helper_handles.push(mscope.spawn(move || {
+                                    let mut local_scratch = ShardScratch::new();
+                                    while let Ok((wave, mut lists)) = wrx.recv() {
+                                        for (shard, list) in my_shards.iter_mut().zip(lists.iter())
+                                        {
+                                            process_shard_worklist(
+                                                idx,
+                                                msi_ref,
+                                                tracked_ref,
+                                                bg_offsets_ref,
+                                                &wave.chunk_pool,
+                                                &wave.aligned_wave,
+                                                &wave.umi_members_by_chunk,
+                                                list,
+                                                cfg,
+                                                shard,
+                                                &mut local_scratch,
+                                            );
+                                        }
+                                        // Release our Arc ref BEFORE signaling completion so the
+                                        // coordinator's `Arc::into_inner` always succeeds cleanly.
+                                        drop(wave);
+                                        for list in &mut lists {
+                                            list.clear();
+                                        }
+                                        if atx.send(lists).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    my_shards
+                                        .into_iter()
+                                        .map(|s| (s.shard_idx, s.into_owned()))
+                                        .collect::<Vec<_>>()
+                                }));
+                            }
+
+                            while let Ok(msg) = merge_rx.recv() {
+                                let MergeWaveMsg {
+                                    chunk_pool,
+                                    aligned_wave,
+                                    wave_microbial,
+                                    snap_io,
+                                    snap_align,
+                                } = msg;
+                                let t2 = std::time::Instant::now();
+                                stage_a_dedup_and_route_wave(
+                                    &part,
+                                    merge_workers,
+                                    &aligned_wave,
+                                    wave_microbial,
+                                    store_umis,
+                                    cfg,
+                                    &mut mscratch,
+                                    deduper_ref,
+                                    qc_ref,
+                                    microbial_ref,
+                                    &mut worker_lists,
+                                );
+
+                                let umi_moved = std::mem::take(&mut mscratch.umi_members_by_chunk);
+                                let wave = Arc::new(WavePayload {
+                                    chunk_pool,
+                                    aligned_wave,
+                                    umi_members_by_chunk: umi_moved,
+                                });
+                                for (hi, wtx) in helper_txs.iter().enumerate() {
+                                    let lists = std::mem::take(&mut worker_lists[hi + 1]);
+                                    if wtx.send((Arc::clone(&wave), lists)).is_err() {
+                                        break;
+                                    }
+                                }
+                                for (shard, list) in
+                                    worker0_shards.iter_mut().zip(worker_lists[0].iter_mut())
+                                {
+                                    process_shard_worklist(
+                                        idx,
+                                        msi_ref,
+                                        tracked_ref,
+                                        bg_offsets_ref,
+                                        &wave.chunk_pool,
+                                        &wave.aligned_wave,
+                                        &wave.umi_members_by_chunk,
+                                        list,
+                                        cfg,
+                                        shard,
+                                        &mut worker0_scratch,
+                                    );
+                                    list.clear();
+                                }
+                                for (hi, arx) in helper_acks.iter().enumerate() {
+                                    if let Ok(recycled) = arx.recv() {
+                                        worker_lists[hi + 1] = recycled;
+                                    }
+                                }
+                                if let Some(payload) = Arc::into_inner(wave) {
+                                    mscratch.umi_members_by_chunk = payload.umi_members_by_chunk;
+                                    let _ = free_tx.send(payload.chunk_pool);
+                                }
+                                *t_merge_ref += t2.elapsed();
+                                if qc_ref.total_fragments >= *next_report_ref {
+                                    eprintln!(
+                                        "[spurfowl stream] {}M frags | io={:.2}s align={:.2}s merge={:.2}s | mapped={:.1}% decoy={:.1}% unmapped={:.1}%",
+                                        qc_ref.total_fragments / 1_000_000,
+                                        snap_io.as_secs_f64(),
+                                        snap_align.as_secs_f64(),
+                                        t_merge_ref.as_secs_f64(),
+                                        100.0 * qc_ref.mapped_fragments as f64 / qc_ref.total_fragments.max(1) as f64,
+                                        100.0 * qc_ref.off_target_decoy_fragments as f64 / qc_ref.total_fragments.max(1) as f64,
+                                        100.0 * qc_ref.unmapped_fragments as f64 / qc_ref.total_fragments.max(1) as f64,
+                                    );
+                                    *next_report_ref += 2_000_000;
+                                }
+                            }
+
+                            // Shut down helpers cleanly and reclaim all shard accumulators.
+                            drop(helper_txs);
+                            for s in worker0_shards {
+                                finished_shards.push((s.shard_idx, s.into_owned()));
+                            }
+                            for h in helper_handles {
+                                if let Ok(v) = h.join() {
+                                    finished_shards.extend(v);
+                                }
+                            }
+                        });
+
+                        finished_shards.sort_unstable_by_key(|(sidx, _)| *sidx);
+                        *owned_out_ref = finished_shards.into_iter().map(|(_, o)| o).collect();
                     }
                     drop(free_tx);
                 });
@@ -1496,7 +2325,6 @@ pub fn run_single_pass_profile(
                     if merge_tx
                         .send(MergeWaveMsg {
                             chunk_pool,
-                            filled,
                             aligned_wave,
                             wave_microbial,
                             snap_io: t_io,
@@ -1512,7 +2340,13 @@ pub fn run_single_pass_profile(
             })
         } else {
             let mut mscratch = PairedMergeScratch::new();
-            std::thread::scope(|scope| {
+            let mut shard_scratch = ShardScratch::new();
+            let mut worker_lists: Vec<Vec<Vec<ShardWorkItem>>> = vec![
+                (0..part.num_shards)
+                    .map(|_| Vec::with_capacity(4096))
+                    .collect(),
+            ];
+            let res: Result<()> = std::thread::scope(|scope| {
                 let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<PairedQualChunk>>(2);
                 let (ready_tx, ready_rx) =
                     std::sync::mpsc::sync_channel::<Result<(Vec<PairedQualChunk>, usize)>>(2);
@@ -1595,21 +2429,35 @@ pub fn run_single_pass_profile(
                     );
                     t_align += t1.elapsed();
                     let t2 = std::time::Instant::now();
-                    merge_paired_wave(
-                        idx,
-                        &msi_index,
-                        &tracked_bitmap,
-                        &chunk_pool[..filled],
-                        aligned_wave,
+                    stage_a_dedup_and_route_wave(
+                        &part,
+                        1,
+                        &aligned_wave,
                         wave_microbial,
                         store_umis,
                         cfg,
                         &mut mscratch,
                         &mut deduper,
-                        &mut result,
-                        &mut alt_store,
-                        &mut active_collector,
+                        &mut result.qc,
+                        &mut result.microbial_accum,
+                        &mut worker_lists,
                     );
+                    for (shard, list) in shards.iter_mut().zip(worker_lists[0].iter_mut()) {
+                        process_shard_worklist(
+                            idx,
+                            &msi_index,
+                            &tracked_bitmap,
+                            bg_offsets_ref,
+                            &chunk_pool,
+                            &aligned_wave,
+                            &mscratch.umi_members_by_chunk,
+                            list,
+                            cfg,
+                            shard,
+                            &mut shard_scratch,
+                        );
+                        list.clear();
+                    }
                     t_merge += t2.elapsed();
                     let _ = free_tx.send(chunk_pool);
                     if result.qc.total_fragments >= next_report_frags {
@@ -1628,11 +2476,29 @@ pub fn run_single_pass_profile(
                 }
                 drop(free_tx);
                 Ok(())
-            })
+            });
+            owned_shards = shards.into_iter().map(TargetShardState::into_owned).collect();
+            res
         };
         pipe_res?;
     } else {
         let mut reader = FastqReader::open(&cfg.r1, cfg.umi_mode)?;
+        let part = ShardPartition::single(num_targets);
+        let tracked_initial = std::mem::take(&mut result.tracked_sites);
+        let bg_offsets_ref = &result.bg_tile_offsets;
+        let mut shards = build_target_shards(
+            idx,
+            &part,
+            cfg,
+            bg_offsets_ref,
+            &mut result.target_depth,
+            &mut result.bg_tiles,
+            &mut result.target_read_counts,
+            &mut result.target_base_counts,
+            &mut result.msi_counts,
+            tracked_initial,
+            builtin_fp_len,
+        );
         let mut chunk_pool: Vec<QualFastqChunk> = (0..cfg.chunks_per_wave.max(1))
             .map(|_| QualFastqChunk::with_capacity(cfg.chunk_size, store_umis))
             .collect();
@@ -1834,6 +2700,7 @@ pub fn run_single_pass_profile(
                                 idx,
                                 &msi_index,
                                 &tracked_bitmap,
+                                bg_offsets_ref,
                                 frag_id,
                                 &aln,
                                 &oriented_r1_seq,
@@ -1842,9 +2709,7 @@ pub fn run_single_pass_profile(
                                 false,
                                 cfg,
                                 &mut merge_ref_buf,
-                                &mut result,
-                                &mut alt_store,
-                                &mut active_collector,
+                                &mut shards[0],
                             );
                         }
                         AlignedSingleRef::OffTargetDecoy { trim_flags } => {
@@ -1870,10 +2735,40 @@ pub fn run_single_pass_profile(
             }
             t_merge += t2.elapsed();
         }
+        owned_shards = shards.into_iter().map(TargetShardState::into_owned).collect();
     }
 
+    // Strict phase-lifetime drop: release sharded dedup table & bitmap before merging shards!
     result.qc.duplicate_fragments = deduper.duplicate_fragments;
     result.qc.umi_tagged_fragments = deduper.umi_tagged_fragments;
+    drop(deduper);
+    drop(tracked_bitmap);
+
+    let mut shard_collectors = Vec::with_capacity(owned_shards.len());
+    for s in owned_shards {
+        result.depth_overflow.extend(s.depth_overflow);
+        result.tracked_sites.extend(s.tracked_sites);
+        for (dst, src) in result
+            .builtin_fp_counts
+            .iter_mut()
+            .zip(s.builtin_fp_counts)
+        {
+            dst.ref_fwd = dst.ref_fwd.saturating_add(src.ref_fwd);
+            dst.ref_rev = dst.ref_rev.saturating_add(src.ref_rev);
+            dst.alt_fwd = dst.alt_fwd.saturating_add(src.alt_fwd);
+            dst.alt_rev = dst.alt_rev.saturating_add(src.alt_rev);
+        }
+        s.alt_store.merge_into_alt_map(
+            &mut result.alt_obs,
+            cfg.keep_singletons,
+            cfg.retain_singleton_keys.as_ref(),
+        );
+        result.qc.on_core_target_reads += s.on_core_target_reads;
+        result.qc.on_padded_only_reads += s.on_padded_only_reads;
+        result.qc.low_mapq_reads += s.low_mapq_reads;
+        shard_collectors.push(s.active_collector);
+    }
+    let active_collector = ActiveRegionCollector::merge_disjoint_shards(shard_collectors);
     result.qc.arena_evicted_tiles = active_collector.arena_evicted_tiles;
     result.qc.arena_dropped_reads = active_collector.arena_dropped_reads;
     if active_collector.arena_dropped_reads > 0 {
@@ -1884,10 +2779,6 @@ pub fn run_single_pass_profile(
             active_collector.arena_evicted_tiles,
         );
     }
-    // Strict phase-lifetime drop: release sharded dedup table & singleton error table BEFORE assembly!
-    drop(deduper);
-    drop(tracked_bitmap);
-    result.alt_obs = alt_store.into_alt_map(cfg.keep_singletons, cfg.retain_singleton_keys.as_ref());
 
     // Run local active-region assembly + Pair-HMM, extract compact indel hints, drop all arenas!
     let t_ar = std::time::Instant::now();
@@ -1971,6 +2862,35 @@ fn apply_umi_base_consensus(
     }
 }
 
+#[inline]
+fn orient_read_ref<'a>(
+    raw_seq: &'a [u8],
+    raw_qual: &'a [u8],
+    is_rc: bool,
+    out_seq: &'a mut Vec<u8>,
+    out_qual: &'a mut Vec<u8>,
+) -> (&'a [u8], &'a [u8]) {
+    if !is_rc {
+        if is_clean_upper_acgt(raw_seq) {
+            return (raw_seq, raw_qual);
+        }
+        out_seq.clear();
+        append_normalized(raw_seq, out_seq);
+        (out_seq.as_slice(), raw_qual)
+    } else {
+        if is_clean_upper_acgt(raw_seq) {
+            out_seq.resize(raw_seq.len(), 0);
+            revcomp_clean_upper_acgt_into(raw_seq, out_seq.as_mut_slice());
+        } else {
+            out_seq.clear();
+            append_revcomp_normalized(raw_seq, out_seq);
+        }
+        out_qual.clear();
+        out_qual.extend(raw_qual.iter().rev().copied());
+        (out_seq.as_slice(), out_qual.as_slice())
+    }
+}
+
 fn orient_read(
     raw_seq: &[u8],
     raw_qual: &[u8],
@@ -1981,10 +2901,19 @@ fn orient_read(
     out_seq.clear();
     out_qual.clear();
     if !is_rc {
-        append_normalized(raw_seq, out_seq);
+        if is_clean_upper_acgt(raw_seq) {
+            out_seq.extend_from_slice(raw_seq);
+        } else {
+            append_normalized(raw_seq, out_seq);
+        }
         out_qual.extend_from_slice(raw_qual);
     } else {
-        append_revcomp_normalized(raw_seq, out_seq);
+        if is_clean_upper_acgt(raw_seq) {
+            out_seq.resize(raw_seq.len(), 0);
+            revcomp_clean_upper_acgt_into(raw_seq, out_seq.as_mut_slice());
+        } else {
+            append_revcomp_normalized(raw_seq, out_seq);
+        }
         out_qual.extend(raw_qual.iter().rev().copied());
     }
 }
@@ -2036,6 +2965,7 @@ fn extract_aligned_bases(
 fn record_bg_tiles_span(
     bg_tiles: &mut [BgTileCounts],
     bg_tile_offsets: &[usize],
+    bg_tile_base: usize,
     target_id: u32,
     target_len: u32,
     local_s: u32,
@@ -2044,7 +2974,7 @@ fn record_bg_tiles_span(
     is_f1r2: bool,
     record_orient: bool,
 ) {
-    let base_off = bg_tile_offsets[target_id as usize];
+    let base_off = bg_tile_offsets[target_id as usize] - bg_tile_base;
     let max_tile = (target_len as usize).div_ceil(BG_TILE_BP).saturating_sub(1);
     let t0 = (local_s as usize / BG_TILE_BP).min(max_tile);
     let t1 = (local_e.saturating_sub(1) as usize / BG_TILE_BP).min(max_tile);
@@ -2088,11 +3018,108 @@ fn tracked_span_has_any(tracked_bitmap: &[u8], d_start: usize, d_end: usize) -> 
     slice.iter().any(|&b| b != 0)
 }
 
+/// Word-wise 8-byte `u64` XOR mismatch scanner for a single ungapped sub-span `[sub_s, sub_e)`.
+/// Produces exact bit-identical `mm_out` and `alt_store` entries as `extract_aligned_bases`,
+/// visiting only differing lanes while skipping 8 matching bases per iteration.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn scan_ungapped_subspan_mismatches(
+    sub_s: u32,
+    sub_len: usize,
+    q_sub_start: usize,
+    q_total_len: usize,
+    padded_start: u32,
+    chrom_id: u32,
+    is_rc: bool,
+    is_f1r2: bool,
+    is_paired: bool,
+    is_clipped: bool,
+    mapq: u8,
+    min_bq: u8,
+    seq: &[u8],
+    qual: &[u8],
+    ref_slice: &[u8],
+    mm_out: &mut SmallVec<[u32; 8]>,
+    alt_store: &mut TwoTierAltStore,
+) {
+    let s_slice = &seq[q_sub_start..q_sub_start + sub_len];
+    let q_slice = &qual[q_sub_start..q_sub_start + sub_len];
+    let r_slice = &ref_slice[..sub_len];
+    let mut k = 0usize;
+    let q_last = q_total_len.saturating_sub(1);
+    let mut handle_lane = |pos_k: usize| {
+        let base = s_slice[pos_k];
+        let ref_b = r_slice[pos_k];
+        if base == ref_b || base == b'N' || ref_b == b'N' {
+            return;
+        }
+        let phred = q_slice[pos_k].saturating_sub(33);
+        if phred < min_bq {
+            return;
+        }
+        let qi = q_sub_start + pos_k;
+        let dist_end = qi.min(q_last.saturating_sub(qi)) as u16;
+        let local_pos = sub_s + pos_k as u32;
+        if dist_end >= 4 {
+            mm_out.push(local_pos);
+        }
+        let alt_2b = base_to_2bit(base);
+        if alt_2b < 4 {
+            alt_store.record(
+                pack_alt_key(chrom_id, padded_start + local_pos, alt_2b),
+                is_rc,
+                is_f1r2,
+                is_paired,
+                dist_end < 10,
+                is_clipped,
+                phred,
+                mapq,
+            );
+        }
+    };
+    while k + 8 <= sub_len {
+        let ws = u64::from_le_bytes([
+            s_slice[k],
+            s_slice[k + 1],
+            s_slice[k + 2],
+            s_slice[k + 3],
+            s_slice[k + 4],
+            s_slice[k + 5],
+            s_slice[k + 6],
+            s_slice[k + 7],
+        ]);
+        let wr = u64::from_le_bytes([
+            r_slice[k],
+            r_slice[k + 1],
+            r_slice[k + 2],
+            r_slice[k + 3],
+            r_slice[k + 4],
+            r_slice[k + 5],
+            r_slice[k + 6],
+            r_slice[k + 7],
+        ]);
+        let mut diff = ws ^ wr;
+        while diff != 0 {
+            let lane = (diff.trailing_zeros() >> 3) as usize;
+            diff &= !(0xFFu64 << (lane * 8));
+            handle_lane(k + lane);
+        }
+        k += 8;
+    }
+    while k < sub_len {
+        if s_slice[k] != r_slice[k] {
+            handle_lane(k);
+        }
+        k += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accumulate_single_into_pileup(
     idx: &MmapIndex,
     msi_index: &MsiTargetIndex,
     tracked_bitmap: &TrackedSiteLookup,
+    bg_tile_offsets: &[usize],
     frag_id: u32,
     aln: &ReadAlignment,
     seq: &[u8],
@@ -2101,28 +3128,28 @@ fn accumulate_single_into_pileup(
     is_paired: bool,
     cfg: &ProfileConfig,
     merge_ref_buf: &mut Vec<u8>,
-    result: &mut ProfileResult,
-    alt_store: &mut TwoTierAltStore,
-    active_collector: &mut ActiveRegionCollector,
+    shard: &mut TargetShardState<'_>,
 ) {
     let target = &idx.targets()[aln.target_id as usize];
     let mid_local = (aln.local_start + aln.ref_len / 2).min(target.seq_len.saturating_sub(1));
     let mid_d_idx = (target.depth_offset + mid_local as u64) as usize;
     if idx.is_core_depth_idx(mid_d_idx) {
-        result.qc.on_core_target_reads += 1;
+        shard.on_core_target_reads += 1;
     } else {
-        result.qc.on_padded_only_reads += 1;
+        shard.on_padded_only_reads += 1;
     }
     if aln.mapq < cfg.min_mapq {
-        result.qc.low_mapq_reads += 1;
+        shard.low_mapq_reads += 1;
         return;
     }
 
-    result.target_read_counts[aln.target_id as usize] += 1;
-    result.target_base_counts[aln.target_id as usize] += aln.ref_len as u64;
+    let local_tid = aln.target_id as usize - shard.target_start;
+    shard.target_read_counts[local_tid] += 1;
+    shard.target_base_counts[local_tid] += aln.ref_len as u64;
     record_bg_tiles_span(
-        &mut result.bg_tiles,
-        &result.bg_tile_offsets,
+        shard.bg_tiles,
+        bg_tile_offsets,
+        shard.bg_tile_base,
         aln.target_id,
         target.seq_len,
         aln.local_start,
@@ -2136,39 +3163,67 @@ fn accumulate_single_into_pileup(
     let span_start = aln.local_start.min(target.seq_len);
     let span_end = aln.local_start.saturating_add(aln.ref_len).min(target.seq_len);
     let d_base = target.depth_offset as usize;
-    let has_tracked = tracked_bitmap.span_has_any(d_base + span_start as usize, d_base + span_end as usize);
+    let has_tracked = tracked_bitmap.target_span_has_any(
+        aln.target_id,
+        d_base + span_start as usize,
+        d_base + span_end as usize,
+    );
 
-    // Zero-allocation 0-mismatch / 0-indel fast path (skips SmallVec + reference unpack + alt_store).
-    if aln.mismatches == 0 && aln.indels == 0 {
+    // Zero-SmallVec ungapped fast path (handles BOTH 0-mismatch and >0-mismatch 0-indel reads,
+    // with NEON depth increment + sparse bit-scan tracked sites + 8-byte u64 XOR mismatch scan).
+    if aln.indels == 0 {
         let q_off = aln.left_clip as usize;
         let n_aln = (aln.ref_len as usize)
             .min(seq.len().saturating_sub(q_off))
             .min((span_end - span_start) as usize);
-        if !has_tracked {
-            result.inc_depth_span_by_qual(
-                d_base + span_start as usize,
-                &qual[q_off..q_off + n_aln],
-                cfg.min_bq,
-            );
-        } else {
-            for k in 0..n_aln {
+        let d_start = d_base + span_start as usize;
+        shard.inc_depth_span_by_qual(d_start, &qual[q_off..q_off + n_aln], cfg.min_bq);
+        if has_tracked {
+            tracked_bitmap.for_each_set_bit(d_start, d_start + n_aln, |d_idx| {
+                let k = d_idx - d_start;
                 let qi = q_off + k;
-                let phred = qual[qi].saturating_sub(33);
-                if phred < cfg.min_bq {
-                    continue;
-                }
-                let local_pos = span_start + k as u32;
-                let d_idx = d_base + local_pos as usize;
-                result.inc_depth(d_idx);
-                if tracked_bitmap.bit_is_set(d_idx) {
-                    let base = seq[qi];
+                if qual[qi].saturating_sub(33) >= cfg.min_bq {
                     let gpos = aln.genomic_start + k as u32;
-                    tracked_bitmap.record_base(result, aln.chrom_id, gpos, base, aln.is_rc);
+                    tracked_bitmap.record_base(
+                        &mut shard.tracked_sites,
+                        &mut shard.builtin_fp_counts,
+                        aln.chrom_id,
+                        gpos,
+                        seq[qi],
+                        aln.is_rc,
+                    );
                 }
-            }
+            });
         }
-        if is_clipped {
-            active_collector.record_event_read_prioritized(
+        let mut mm_positions: SmallVec<[u32; 8]> = SmallVec::new();
+        if aln.mismatches > 0 && n_aln > 0 {
+            idx.unpack_target_slice(aln.target_id, span_start, n_aln, merge_ref_buf);
+            scan_ungapped_subspan_mismatches(
+                span_start,
+                n_aln,
+                q_off,
+                seq.len(),
+                target.padded_start,
+                aln.chrom_id,
+                aln.is_rc,
+                is_f1r2,
+                is_paired,
+                is_clipped,
+                aln.mapq,
+                cfg.min_bq,
+                seq,
+                qual,
+                merge_ref_buf,
+                &mut mm_positions,
+                &mut shard.alt_store,
+            );
+        }
+        let clustered_mm_pos = mm_positions
+            .windows(2)
+            .find(|w| w[1].saturating_sub(w[0]) <= 12)
+            .map(|w| w[0]);
+        if is_clipped || clustered_mm_pos.is_some() {
+            shard.active_collector.record_event_read_prioritized(
                 frag_id,
                 target.seq_len,
                 aln,
@@ -2176,14 +3231,24 @@ fn accumulate_single_into_pileup(
                 qual,
                 is_f1r2,
                 is_paired,
-                None,
+                clustered_mm_pos,
                 |pos| idx.is_core_within_flank(aln.target_id, pos, 25),
             );
         } else {
-            active_collector.record_supporting_ref_read(frag_id, aln, seq, qual, is_f1r2, is_paired);
+            shard
+                .active_collector
+                .record_supporting_ref_read(frag_id, aln, seq, qual, is_f1r2, is_paired);
         }
         let mut dummy_seen: SmallVec<[usize; 4]> = SmallVec::new();
-        measure_msi_for_read(idx, msi_index, aln, seq, &mut result.msi_counts, &mut dummy_seen);
+        measure_msi_for_read(
+            idx,
+            msi_index,
+            aln,
+            seq,
+            shard.msi_counts,
+            shard.msi_base,
+            &mut dummy_seen,
+        );
         return;
     }
 
@@ -2200,11 +3265,18 @@ fn accumulate_single_into_pileup(
             continue;
         }
         let d_idx = d_base + local_pos as usize;
-        result.inc_depth(d_idx);
+        shard.inc_depth(d_idx);
 
         // O(1) 1-bit bitmap gate before HashMap lookup!
         if has_tracked && tracked_bitmap.bit_is_set(d_idx) {
-            tracked_bitmap.record_base(result, aln.chrom_id, gpos, base, aln.is_rc);
+            tracked_bitmap.record_base(
+                &mut shard.tracked_sites,
+                &mut shard.builtin_fp_counts,
+                aln.chrom_id,
+                gpos,
+                base,
+                aln.is_rc,
+            );
         }
 
         let ref_b = merge_ref_buf[(local_pos - span_start) as usize];
@@ -2214,7 +3286,7 @@ fn accumulate_single_into_pileup(
             }
             let alt_2b = base_to_2bit(base);
             if alt_2b < 4 {
-                alt_store.record(
+                shard.alt_store.record(
                     pack_alt_key(aln.chrom_id, gpos, alt_2b),
                     aln.is_rc,
                     is_f1r2,
@@ -2233,7 +3305,7 @@ fn accumulate_single_into_pileup(
         .find(|w| w[1].saturating_sub(w[0]) <= 12)
         .map(|w| w[0]);
     if aln.indels > 0 || is_clipped || clustered_mm_pos.is_some() {
-        active_collector.record_event_read_prioritized(
+        shard.active_collector.record_event_read_prioritized(
             frag_id,
             target.seq_len,
             aln,
@@ -2245,11 +3317,21 @@ fn accumulate_single_into_pileup(
             |pos| idx.is_core_within_flank(aln.target_id, pos, 25),
         );
     } else {
-        active_collector.record_supporting_ref_read(frag_id, aln, seq, qual, is_f1r2, is_paired);
+        shard
+            .active_collector
+            .record_supporting_ref_read(frag_id, aln, seq, qual, is_f1r2, is_paired);
     }
 
     let mut dummy_seen: SmallVec<[usize; 4]> = SmallVec::new();
-    measure_msi_for_read(idx, msi_index, aln, seq, &mut result.msi_counts, &mut dummy_seen);
+    measure_msi_for_read(
+        idx,
+        msi_index,
+        aln,
+        seq,
+        shard.msi_counts,
+        shard.msi_base,
+        &mut dummy_seen,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2257,6 +3339,7 @@ fn accumulate_paired_into_pileup(
     idx: &MmapIndex,
     msi_index: &MsiTargetIndex,
     tracked_bitmap: &TrackedSiteLookup,
+    bg_tile_offsets: &[usize],
     frag_id: u32,
     r1: &ReadAlignment,
     r1_seq: &[u8],
@@ -2267,20 +3350,18 @@ fn accumulate_paired_into_pileup(
     is_f1r2: bool,
     cfg: &ProfileConfig,
     merge_ref_buf: &mut Vec<u8>,
-    result: &mut ProfileResult,
-    alt_store: &mut TwoTierAltStore,
-    active_collector: &mut ActiveRegionCollector,
+    shard: &mut TargetShardState<'_>,
 ) {
     let r1_end = r1.genomic_start + r1.ref_len.saturating_sub(1);
     let r2_end = r2.genomic_start + r2.ref_len.saturating_sub(1);
     if r1.target_id != r2.target_id || r1_end < r2.genomic_start || r2_end < r1.genomic_start {
         accumulate_single_into_pileup(
-            idx, msi_index, tracked_bitmap, frag_id, r1, r1_seq, r1_qual, is_f1r2, true, cfg,
-            merge_ref_buf, result, alt_store, active_collector,
+            idx, msi_index, tracked_bitmap, bg_tile_offsets, frag_id, r1, r1_seq, r1_qual, is_f1r2,
+            true, cfg, merge_ref_buf, shard,
         );
         accumulate_single_into_pileup(
-            idx, msi_index, tracked_bitmap, frag_id, r2, r2_seq, r2_qual, is_f1r2, true, cfg,
-            merge_ref_buf, result, alt_store, active_collector,
+            idx, msi_index, tracked_bitmap, bg_tile_offsets, frag_id, r2, r2_seq, r2_qual, is_f1r2,
+            true, cfg, merge_ref_buf, shard,
         );
         return;
     }
@@ -2289,28 +3370,30 @@ fn accumulate_paired_into_pileup(
     for aln in [r1, r2] {
         let mid_l = (aln.local_start + aln.ref_len / 2).min(target.seq_len.saturating_sub(1));
         if idx.is_core_depth_idx((target.depth_offset + mid_l as u64) as usize) {
-            result.qc.on_core_target_reads += 1;
+            shard.on_core_target_reads += 1;
         } else {
-            result.qc.on_padded_only_reads += 1;
+            shard.on_padded_only_reads += 1;
         }
     }
     if r1.mapq < cfg.min_mapq {
-        result.qc.low_mapq_reads += 2;
+        shard.low_mapq_reads += 2;
         return;
     }
 
-    result.target_read_counts[r1.target_id as usize] += 2;
+    let local_tid = r1.target_id as usize - shard.target_start;
+    shard.target_read_counts[local_tid] += 2;
     let union_start = r1.local_start.min(r2.local_start);
     let union_end = (r1.local_start + r1.ref_len).max(r2.local_start + r2.ref_len);
-    result.target_base_counts[r1.target_id as usize] += (union_end - union_start) as u64;
+    shard.target_base_counts[local_tid] += (union_end - union_start) as u64;
 
     // Record per-tile background counts matching fragment-deduplicated units:
     // - orientation (`f1r2`/`f2r1`): ONCE per covered tile across the fragment union!
     // - strand (`fwd`/`rev`): once per covered tile per mate (balanced on overlap tiles, matching the
     //   deterministic equal-BQ tie-breaker below!).
     record_bg_tiles_span(
-        &mut result.bg_tiles,
-        &result.bg_tile_offsets,
+        shard.bg_tiles,
+        bg_tile_offsets,
+        shard.bg_tile_base,
         r1.target_id,
         target.seq_len,
         r1.local_start,
@@ -2320,8 +3403,9 @@ fn accumulate_paired_into_pileup(
         false,
     );
     record_bg_tiles_span(
-        &mut result.bg_tiles,
-        &result.bg_tile_offsets,
+        shard.bg_tiles,
+        bg_tile_offsets,
+        shard.bg_tile_base,
         r2.target_id,
         target.seq_len,
         r2.local_start,
@@ -2331,12 +3415,12 @@ fn accumulate_paired_into_pileup(
         false,
     );
     {
-        let base_off = result.bg_tile_offsets[r1.target_id as usize];
+        let base_off = bg_tile_offsets[r1.target_id as usize] - shard.bg_tile_base;
         let max_tile = (target.seq_len as usize).div_ceil(BG_TILE_BP).saturating_sub(1);
         let t0 = (union_start as usize / BG_TILE_BP).min(max_tile);
         let t1 = (union_end.saturating_sub(1) as usize / BG_TILE_BP).min(max_tile);
         for ti in t0..=t1 {
-            let t = &mut result.bg_tiles[base_off + ti];
+            let t = &mut shard.bg_tiles[base_off + ti];
             if is_f1r2 {
                 t.f1r2 = t.f1r2.saturating_add(1);
             } else {
@@ -2348,7 +3432,11 @@ fn accumulate_paired_into_pileup(
     let u_s = union_start.min(target.seq_len);
     let u_e = union_end.min(target.seq_len);
     let d_base = target.depth_offset as usize;
-    let has_tracked = tracked_bitmap.span_has_any(d_base + u_s as usize, d_base + u_e as usize);
+    let has_tracked = tracked_bitmap.target_span_has_any(
+        r1.target_id,
+        d_base + u_s as usize,
+        d_base + u_e as usize,
+    );
 
     // Post-alignment concordant dovetail safety guard: any base extending past the opposite mate's
     // 5' ligation boundary is read-through adapter (even if sequencing errors broke pre-trim).
@@ -2361,18 +3449,10 @@ fn accumulate_paired_into_pileup(
     let r1_clipped = r1.left_clip >= 5 || r1.right_clip >= 5;
     let r2_clipped = r2.left_clip >= 5 || r2.right_clip >= 5;
 
-    // Zero-allocation overlapping clean-pair fast path: when both mates have 0 mismatches, 0 indels,
-    // no 'N' bases, no reference 'N' runs on this target, and no tracked SNPs in the union span,
-    // both mates provably agree at every overlapping base (`best_q = q1.max(q2)`).
-    if r1.mismatches == 0
-        && r2.mismatches == 0
-        && r1.indels == 0
-        && r2.indels == 0
-        && !has_tracked
-        && (target.flags & TargetRecord::FLAG_HAS_AMBIG) == 0
-        && !r1_seq.contains(&b'N')
-        && !r2_seq.contains(&b'N')
-    {
+    // Zero-SmallVec ungapped overlapping-pair fast path (handles ~97% of all pairs, including
+    // mismatches, discordant overlap bases, and tracked SNPs, with NEON depth increments, sparse
+    // bit-scan tracked-site lookup, and 8-byte u64 XOR mismatch/discordance scanning).
+    if r1.indels == 0 && r2.indels == 0 {
         let q1_off = r1.left_clip as usize;
         let q2_off = r2.left_clip as usize;
         let n1 = (r1.ref_len as usize).min(r1_seq.len().saturating_sub(q1_off));
@@ -2395,94 +3475,326 @@ fn accumulate_paired_into_pileup(
         }
         let has1 = l1_s < l1_e;
         let has2 = l2_s < l2_e;
+        let clean_zero_mm = r1.mismatches == 0
+            && r2.mismatches == 0
+            && (target.flags & TargetRecord::FLAG_HAS_AMBIG) == 0
+            && !r1_seq.contains(&b'N')
+            && !r2_seq.contains(&b'N');
+        let mut mm1: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut mm2: SmallVec<[u32; 8]> = SmallVec::new();
+        let need_ref = !clean_zero_mm && (has1 || has2);
+        if need_ref {
+            idx.unpack_target_slice(r1.target_id, u_s, (u_e - u_s) as usize, merge_ref_buf);
+        }
+        let salvage_diff = cfg.min_overlap_diff_q.max(15);
+
+        // Helper closure for single-mate sub-spans (left-only, right-only, or disjoint).
+        macro_rules! process_mate_subspan {
+            ($mate:expr, $seq:expr, $qual:expr, $q_off:expr, $clipped:expr, $mm:expr, $sub_s:expr, $sub_e:expr) => {{
+                let sub_len = ($sub_e - $sub_s) as usize;
+                let qs = $q_off + ($sub_s - $mate.local_start) as usize;
+                let d_start = d_base + $sub_s as usize;
+                shard.inc_depth_span_by_qual(d_start, &$qual[qs..qs + sub_len], cfg.min_bq);
+                if has_tracked {
+                    tracked_bitmap.for_each_set_bit(d_start, d_start + sub_len, |d_idx| {
+                        let k = d_idx - d_start;
+                        let qi = qs + k;
+                        if $qual[qi].saturating_sub(33) >= cfg.min_bq {
+                            let gpos = target.padded_start + $sub_s + k as u32;
+                            tracked_bitmap.record_base(
+                                &mut shard.tracked_sites,
+                                &mut shard.builtin_fp_counts,
+                                r1.chrom_id,
+                                gpos,
+                                $seq[qi],
+                                $mate.is_rc,
+                            );
+                        }
+                    });
+                }
+                if $mate.mismatches > 0 && sub_len > 0 {
+                    let ref_off = ($sub_s - u_s) as usize;
+                    scan_ungapped_subspan_mismatches(
+                        $sub_s,
+                        sub_len,
+                        qs,
+                        $seq.len(),
+                        target.padded_start,
+                        r1.chrom_id,
+                        $mate.is_rc,
+                        is_f1r2,
+                        true,
+                        $clipped,
+                        r1.mapq,
+                        cfg.min_bq,
+                        $seq,
+                        $qual,
+                        &merge_ref_buf[ref_off..ref_off + sub_len],
+                        &mut $mm,
+                        &mut shard.alt_store,
+                    );
+                }
+            }};
+        }
+
         match (has1, has2) {
             (true, false) => {
-                let q1_s = q1_off + (l1_s - r1.local_start) as usize;
-                let len1 = (l1_e - l1_s) as usize;
-                result.inc_depth_span_by_qual(
-                    d_base + l1_s as usize,
-                    &r1_qual[q1_s..q1_s + len1],
-                    cfg.min_bq,
-                );
+                process_mate_subspan!(r1, r1_seq, r1_qual, q1_off, r1_clipped, mm1, l1_s, l1_e);
             }
             (false, true) => {
-                let q2_s = q2_off + (l2_s - r2.local_start) as usize;
-                let len2 = (l2_e - l2_s) as usize;
-                result.inc_depth_span_by_qual(
-                    d_base + l2_s as usize,
-                    &r2_qual[q2_s..q2_s + len2],
-                    cfg.min_bq,
-                );
+                process_mate_subspan!(r2, r2_seq, r2_qual, q2_off, r2_clipped, mm2, l2_s, l2_e);
             }
             (true, true) => {
                 let ov_s = l1_s.max(l2_s);
                 let ov_e = l1_e.min(l2_e);
                 if ov_s < ov_e {
-                    // Up to 3 branchless NEON sub-spans: left-only, overlap (max qual), right-only!
+                    // 1) Left-only sub-span
                     if l1_s < ov_s {
-                        let qs = q1_off + (l1_s - r1.local_start) as usize;
-                        let n = (ov_s - l1_s) as usize;
-                        result.inc_depth_span_by_qual(
-                            d_base + l1_s as usize,
-                            &r1_qual[qs..qs + n],
-                            cfg.min_bq,
-                        );
+                        process_mate_subspan!(r1, r1_seq, r1_qual, q1_off, r1_clipped, mm1, l1_s, ov_s);
                     } else if l2_s < ov_s {
-                        let qs = q2_off + (l2_s - r2.local_start) as usize;
-                        let n = (ov_s - l2_s) as usize;
-                        result.inc_depth_span_by_qual(
-                            d_base + l2_s as usize,
-                            &r2_qual[qs..qs + n],
-                            cfg.min_bq,
-                        );
+                        process_mate_subspan!(r2, r2_seq, r2_qual, q2_off, r2_clipped, mm2, l2_s, ov_s);
                     }
+
+                    // 2) Overlap sub-span [ov_s, ov_e): NEON max-qual depth + u64 XOR mismatch/discordance scan
                     let q1_ov = q1_off + (ov_s - r1.local_start) as usize;
                     let q2_ov = q2_off + (ov_s - r2.local_start) as usize;
                     let n_ov = (ov_e - ov_s) as usize;
-                    result.inc_depth_span_max_qual(
-                        d_base + ov_s as usize,
+                    let d_ov = d_base + ov_s as usize;
+                    shard.inc_depth_span_max_qual(
+                        d_ov,
                         &r1_qual[q1_ov..q1_ov + n_ov],
                         &r2_qual[q2_ov..q2_ov + n_ov],
                         cfg.min_bq,
                     );
-                    if ov_e < l1_e {
-                        let qs = q1_off + (ov_e - r1.local_start) as usize;
-                        let n = (l1_e - ov_e) as usize;
-                        result.inc_depth_span_by_qual(
-                            d_base + ov_e as usize,
-                            &r1_qual[qs..qs + n],
-                            cfg.min_bq,
-                        );
-                    } else if ov_e < l2_e {
-                        let qs = q2_off + (ov_e - r2.local_start) as usize;
-                        let n = (l2_e - ov_e) as usize;
-                        result.inc_depth_span_by_qual(
-                            d_base + ov_e as usize,
-                            &r2_qual[qs..qs + n],
-                            cfg.min_bq,
-                        );
+                    if has_tracked {
+                        tracked_bitmap.for_each_set_bit(d_ov, d_ov + n_ov, |d_idx| {
+                            let k = d_idx - d_ov;
+                            let b1 = r1_seq[q1_ov + k];
+                            let b2 = r2_seq[q2_ov + k];
+                            let p1 = r1_qual[q1_ov + k].saturating_sub(33);
+                            let p2 = r2_qual[q2_ov + k].saturating_sub(33);
+                            let gpos = target.padded_start + ov_s + k as u32;
+                            if b1 == b2 {
+                                if p1.max(p2) >= cfg.min_bq {
+                                    let strand_rc = if p1 > p2 {
+                                        r1.is_rc
+                                    } else if p2 > p1 {
+                                        r2.is_rc
+                                    } else if ((frag_id ^ gpos) & 1) == 0 {
+                                        r1.is_rc
+                                    } else {
+                                        r2.is_rc
+                                    };
+                                    tracked_bitmap.record_base(
+                                        &mut shard.tracked_sites,
+                                        &mut shard.builtin_fp_counts,
+                                        r1.chrom_id,
+                                        gpos,
+                                        b1,
+                                        strand_rc,
+                                    );
+                                }
+                            } else {
+                                let min_q = p1.min(p2);
+                                let diff = p1.abs_diff(p2);
+                                if min_q < cfg.min_bq && diff >= salvage_diff && diff >= cfg.min_bq {
+                                    if p1 > p2 {
+                                        tracked_bitmap.record_base(
+                                            &mut shard.tracked_sites,
+                                            &mut shard.builtin_fp_counts,
+                                            r1.chrom_id,
+                                            gpos,
+                                            b1,
+                                            r1.is_rc,
+                                        );
+                                    } else {
+                                        tracked_bitmap.record_base(
+                                            &mut shard.tracked_sites,
+                                            &mut shard.builtin_fp_counts,
+                                            r1.chrom_id,
+                                            gpos,
+                                            b2,
+                                            r2.is_rc,
+                                        );
+                                    }
+                                }
+                            }
+                        });
                     }
+                    if !clean_zero_mm && n_ov > 0 {
+                        let s1_ov = &r1_seq[q1_ov..q1_ov + n_ov];
+                        let s2_ov = &r2_seq[q2_ov..q2_ov + n_ov];
+                        let q1_sl = &r1_qual[q1_ov..q1_ov + n_ov];
+                        let q2_sl = &r2_qual[q2_ov..q2_ov + n_ov];
+                        let ref_off = (ov_s - u_s) as usize;
+                        let r_ov = &merge_ref_buf[ref_off..ref_off + n_ov];
+                        let r1_last = r1_seq.len().saturating_sub(1);
+                        let r2_last = r2_seq.len().saturating_sub(1);
+                        let both_clipped = r1_clipped && r2_clipped;
+                        let mut handle_ov_lane = |pos_k: usize| {
+                            let b1 = s1_ov[pos_k];
+                            let b2 = s2_ov[pos_k];
+                            let ref_b = r_ov[pos_k];
+                            let p1 = q1_sl[pos_k].saturating_sub(33);
+                            let p2 = q2_sl[pos_k].saturating_sub(33);
+                            let local_pos = ov_s + pos_k as u32;
+                            let gpos = target.padded_start + local_pos;
+                            if b1 == b2 {
+                                let best_q = p1.max(p2);
+                                if best_q < cfg.min_bq || b1 == ref_b || b1 == b'N' || ref_b == b'N' {
+                                    return;
+                                }
+                                let qi1 = q1_ov + pos_k;
+                                let qi2 = q2_ov + pos_k;
+                                let d1 = qi1.min(r1_last.saturating_sub(qi1)) as u16;
+                                let d2 = qi2.min(r2_last.saturating_sub(qi2)) as u16;
+                                let best_dist = d1.max(d2);
+                                if best_dist >= 4 {
+                                    mm1.push(local_pos);
+                                    mm2.push(local_pos);
+                                }
+                                let alt_2b = base_to_2bit(b1);
+                                if alt_2b < 4 {
+                                    let strand_rc = if p1 > p2 {
+                                        r1.is_rc
+                                    } else if p2 > p1 {
+                                        r2.is_rc
+                                    } else if ((frag_id ^ gpos) & 1) == 0 {
+                                        r1.is_rc
+                                    } else {
+                                        r2.is_rc
+                                    };
+                                    shard.alt_store.record(
+                                        pack_alt_key(r1.chrom_id, gpos, alt_2b),
+                                        strand_rc,
+                                        is_f1r2,
+                                        true,
+                                        best_dist < 10,
+                                        both_clipped,
+                                        best_q,
+                                        r1.mapq,
+                                    );
+                                }
+                            } else {
+                                // Discordant R1 vs R2 base: revert optimistic depth if discarded!
+                                let opt_inc = p1.max(p2) >= cfg.min_bq;
+                                let min_q = p1.min(p2);
+                                let diff = p1.abs_diff(p2);
+                                if min_q < cfg.min_bq && diff >= salvage_diff && diff >= cfg.min_bq {
+                                    let (base, dist_end, is_rc, is_clipped, is_r1) = if p1 > p2 {
+                                        let qi1 = q1_ov + pos_k;
+                                        (
+                                            b1,
+                                            qi1.min(r1_last.saturating_sub(qi1)) as u16,
+                                            r1.is_rc,
+                                            r1_clipped,
+                                            true,
+                                        )
+                                    } else {
+                                        let qi2 = q2_ov + pos_k;
+                                        (
+                                            b2,
+                                            qi2.min(r2_last.saturating_sub(qi2)) as u16,
+                                            r2.is_rc,
+                                            r2_clipped,
+                                            false,
+                                        )
+                                    };
+                                    if base != ref_b && base != b'N' && ref_b != b'N' {
+                                        if dist_end >= 4 {
+                                            if is_r1 {
+                                                mm1.push(local_pos);
+                                            } else {
+                                                mm2.push(local_pos);
+                                            }
+                                        }
+                                        let alt_2b = base_to_2bit(base);
+                                        if alt_2b < 4 {
+                                            shard.alt_store.record(
+                                                pack_alt_key(r1.chrom_id, gpos, alt_2b),
+                                                is_rc,
+                                                is_f1r2,
+                                                true,
+                                                dist_end < 10,
+                                                is_clipped,
+                                                diff,
+                                                r1.mapq,
+                                            );
+                                        }
+                                    }
+                                } else if opt_inc {
+                                    shard.dec_depth(d_ov + pos_k);
+                                }
+                            }
+                        };
+                        let mut k = 0usize;
+                        while k + 8 <= n_ov {
+                            let w1 = u64::from_le_bytes([
+                                s1_ov[k],
+                                s1_ov[k + 1],
+                                s1_ov[k + 2],
+                                s1_ov[k + 3],
+                                s1_ov[k + 4],
+                                s1_ov[k + 5],
+                                s1_ov[k + 6],
+                                s1_ov[k + 7],
+                            ]);
+                            let w2 = u64::from_le_bytes([
+                                s2_ov[k],
+                                s2_ov[k + 1],
+                                s2_ov[k + 2],
+                                s2_ov[k + 3],
+                                s2_ov[k + 4],
+                                s2_ov[k + 5],
+                                s2_ov[k + 6],
+                                s2_ov[k + 7],
+                            ]);
+                            let wr = u64::from_le_bytes([
+                                r_ov[k],
+                                r_ov[k + 1],
+                                r_ov[k + 2],
+                                r_ov[k + 3],
+                                r_ov[k + 4],
+                                r_ov[k + 5],
+                                r_ov[k + 6],
+                                r_ov[k + 7],
+                            ]);
+                            let mut diff = (w1 ^ w2) | (w1 ^ wr);
+                            while diff != 0 {
+                                let lane = (diff.trailing_zeros() >> 3) as usize;
+                                diff &= !(0xFFu64 << (lane * 8));
+                                handle_ov_lane(k + lane);
+                            }
+                            k += 8;
+                        }
+                        while k < n_ov {
+                            if s1_ov[k] != s2_ov[k] || s1_ov[k] != r_ov[k] {
+                                handle_ov_lane(k);
+                            }
+                            k += 1;
+                        }
+                    }
+
+                    // 3) Right-only sub-span
+                    if ov_e < l1_e {
+                        process_mate_subspan!(r1, r1_seq, r1_qual, q1_off, r1_clipped, mm1, ov_e, l1_e);
+                    } else if ov_e < l2_e {
+                        process_mate_subspan!(r2, r2_seq, r2_qual, q2_off, r2_clipped, mm2, ov_e, l2_e);
+                    }
+                } else if l1_s < l2_s {
+                    process_mate_subspan!(r1, r1_seq, r1_qual, q1_off, r1_clipped, mm1, l1_s, l1_e);
+                    process_mate_subspan!(r2, r2_seq, r2_qual, q2_off, r2_clipped, mm2, l2_s, l2_e);
                 } else {
-                    let q1_s = q1_off + (l1_s - r1.local_start) as usize;
-                    let len1 = (l1_e - l1_s) as usize;
-                    result.inc_depth_span_by_qual(
-                        d_base + l1_s as usize,
-                        &r1_qual[q1_s..q1_s + len1],
-                        cfg.min_bq,
-                    );
-                    let q2_s = q2_off + (l2_s - r2.local_start) as usize;
-                    let len2 = (l2_e - l2_s) as usize;
-                    result.inc_depth_span_by_qual(
-                        d_base + l2_s as usize,
-                        &r2_qual[q2_s..q2_s + len2],
-                        cfg.min_bq,
-                    );
+                    process_mate_subspan!(r2, r2_seq, r2_qual, q2_off, r2_clipped, mm2, l2_s, l2_e);
+                    process_mate_subspan!(r1, r1_seq, r1_qual, q1_off, r1_clipped, mm1, l1_s, l1_e);
                 }
             }
             (false, false) => {}
         }
-        if r1_clipped {
-            active_collector.record_event_read_prioritized(
+
+        let c1 = mm1.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
+        if r1_clipped || c1.is_some() {
+            shard.active_collector.record_event_read_prioritized(
                 frag_id,
                 target.seq_len,
                 r1,
@@ -2490,14 +3802,17 @@ fn accumulate_paired_into_pileup(
                 r1_qual,
                 is_f1r2,
                 true,
-                None,
+                c1,
                 |pos| idx.is_core_within_flank(r1.target_id, pos, 25),
             );
         } else {
-            active_collector.record_supporting_ref_read(frag_id, r1, r1_seq, r1_qual, is_f1r2, true);
+            shard
+                .active_collector
+                .record_supporting_ref_read(frag_id, r1, r1_seq, r1_qual, is_f1r2, true);
         }
-        if r2_clipped {
-            active_collector.record_event_read_prioritized(
+        let c2 = mm2.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
+        if r2_clipped || c2.is_some() {
+            shard.active_collector.record_event_read_prioritized(
                 frag_id,
                 target.seq_len,
                 r2,
@@ -2505,15 +3820,33 @@ fn accumulate_paired_into_pileup(
                 r2_qual,
                 is_f1r2,
                 true,
-                None,
+                c2,
                 |pos| idx.is_core_within_flank(r2.target_id, pos, 25),
             );
         } else {
-            active_collector.record_supporting_ref_read(frag_id, r2, r2_seq, r2_qual, is_f1r2, true);
+            shard
+                .active_collector
+                .record_supporting_ref_read(frag_id, r2, r2_seq, r2_qual, is_f1r2, true);
         }
         let mut seen_msi: SmallVec<[usize; 4]> = SmallVec::new();
-        measure_msi_for_read(idx, msi_index, r1, r1_seq, &mut result.msi_counts, &mut seen_msi);
-        measure_msi_for_read(idx, msi_index, r2, r2_seq, &mut result.msi_counts, &mut seen_msi);
+        measure_msi_for_read(
+            idx,
+            msi_index,
+            r1,
+            r1_seq,
+            shard.msi_counts,
+            shard.msi_base,
+            &mut seen_msi,
+        );
+        measure_msi_for_read(
+            idx,
+            msi_index,
+            r2,
+            r2_seq,
+            shard.msi_counts,
+            shard.msi_base,
+            &mut seen_msi,
+        );
         return;
     }
 
@@ -2601,10 +3934,17 @@ fn accumulate_paired_into_pileup(
         }
 
         let d_idx = d_base + local_pos as usize;
-        result.inc_depth(d_idx);
+        shard.inc_depth(d_idx);
 
         if has_tracked && tracked_bitmap.bit_is_set(d_idx) {
-            tracked_bitmap.record_base(result, r1.chrom_id, gpos, base, is_rc);
+            tracked_bitmap.record_base(
+                &mut shard.tracked_sites,
+                &mut shard.builtin_fp_counts,
+                r1.chrom_id,
+                gpos,
+                base,
+                is_rc,
+            );
         }
 
         let ref_b = merge_ref_buf[(local_pos - u_s) as usize];
@@ -2619,7 +3959,7 @@ fn accumulate_paired_into_pileup(
             }
             let alt_2b = base_to_2bit(base);
             if alt_2b < 4 {
-                alt_store.record(
+                shard.alt_store.record(
                     pack_alt_key(r1.chrom_id, gpos, alt_2b),
                     is_rc,
                     is_f1r2,
@@ -2635,7 +3975,7 @@ fn accumulate_paired_into_pileup(
 
     let c1 = mm1.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
     if r1.indels > 0 || r1_clipped || c1.is_some() {
-        active_collector.record_event_read_prioritized(
+        shard.active_collector.record_event_read_prioritized(
             frag_id,
             target.seq_len,
             r1,
@@ -2647,11 +3987,13 @@ fn accumulate_paired_into_pileup(
             |pos| idx.is_core_within_flank(r1.target_id, pos, 25),
         );
     } else {
-        active_collector.record_supporting_ref_read(frag_id, r1, r1_seq, r1_qual, is_f1r2, true);
+        shard
+            .active_collector
+            .record_supporting_ref_read(frag_id, r1, r1_seq, r1_qual, is_f1r2, true);
     }
     let c2 = mm2.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
     if r2.indels > 0 || r2_clipped || c2.is_some() {
-        active_collector.record_event_read_prioritized(
+        shard.active_collector.record_event_read_prioritized(
             frag_id,
             target.seq_len,
             r2,
@@ -2663,13 +4005,31 @@ fn accumulate_paired_into_pileup(
             |pos| idx.is_core_within_flank(r2.target_id, pos, 25),
         );
     } else {
-        active_collector.record_supporting_ref_read(frag_id, r2, r2_seq, r2_qual, is_f1r2, true);
+        shard
+            .active_collector
+            .record_supporting_ref_read(frag_id, r2, r2_seq, r2_qual, is_f1r2, true);
     }
 
     // Deduplicate overlapping R1/R2 MSI counts: each fragment contributes at most ONCE per locus!
     let mut seen_msi: SmallVec<[usize; 4]> = SmallVec::new();
-    measure_msi_for_read(idx, msi_index, r1, r1_seq, &mut result.msi_counts, &mut seen_msi);
-    measure_msi_for_read(idx, msi_index, r2, r2_seq, &mut result.msi_counts, &mut seen_msi);
+    measure_msi_for_read(
+        idx,
+        msi_index,
+        r1,
+        r1_seq,
+        shard.msi_counts,
+        shard.msi_base,
+        &mut seen_msi,
+    );
+    measure_msi_for_read(
+        idx,
+        msi_index,
+        r2,
+        r2_seq,
+        shard.msi_counts,
+        shard.msi_base,
+        &mut seen_msi,
+    );
 }
 
 fn measure_msi_for_read(
@@ -2678,6 +4038,7 @@ fn measure_msi_for_read(
     aln: &ReadAlignment,
     seq: &[u8],
     msi_counts: &mut [MsiLocusCounts],
+    msi_base: usize,
     seen_loci: &mut SmallVec<[usize; 4]>,
 ) {
     if seq.is_empty() {
@@ -2722,7 +4083,7 @@ fn measure_msi_for_read(
             }
         }
         let obs_bp = (loc.repeat_bp as i32 + delta).clamp(1, 64) as usize;
-        let slot = &mut msi_counts[loc_idx];
+        let slot = &mut msi_counts[loc_idx - msi_base];
         slot.len_hist[obs_bp] = slot.len_hist[obs_bp].saturating_add(1);
         slot.total_spanning = slot.total_spanning.saturating_add(1);
         seen_loci.push(loc_idx);

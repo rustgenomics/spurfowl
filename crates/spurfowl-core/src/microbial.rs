@@ -23,7 +23,7 @@ enum MicrobialScreenInner<'a> {
 
 /// Runtime unmapped-read screening index combining the 17 built-in PerturbAtlas 21-mer vector
 /// cassettes with either an external `.gann`/`.lann`/`.sann` microbial panel OR the lazy-loaded
-/// built-in 8 *Mycoplasma* + 6 virus default QC panel.
+/// built-in 35-taxon microbial/viral/cross-species default QC panel.
 pub struct MicrobialScreenIndex<'a> {
     inner: MicrobialScreenInner<'a>,
 }
@@ -65,8 +65,8 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
     }
 
-    /// Borrow the lazy-loaded (`OnceLock`) built-in 8 *Mycoplasma* + 6 virus + 17 PerturbAtlas
-    /// vector cassette screening index (zero per-run rebuild cost).
+    /// Borrow the lazy-loaded (`OnceLock`) built-in 35-taxon microbial/viral/cross-species +
+    /// 17 PerturbAtlas vector cassette screening index (zero per-run rebuild cost).
     #[inline]
     pub fn builtin() -> Self {
         Self {
@@ -76,7 +76,7 @@ impl<'a> MicrobialScreenIndex<'a> {
 
     /// Select the runtime microbial screening index for a profiling run:
     /// - External companion DB when `ann` is `Some`
-    /// - Built-in 8 *Mycoplasma* + 6 virus + 17 vector cassettes when `ann` is `None` and `enable_builtin_qc` is `true`
+    /// - Built-in 35-taxon microbial/viral/cross-species + 17 vector cassettes when `ann` is `None` and `enable_builtin_qc` is `true`
     /// - `None` (screening disabled) when `ann` is `None` and `enable_builtin_qc` is `false` (`--no-qc`)
     pub fn for_run(ann: Option<&'a MmapAnn>, enable_builtin_qc: bool) -> Option<Self> {
         if let Some(a) = ann {

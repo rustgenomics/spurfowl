@@ -9,7 +9,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome (WES) and targeted DNA panel FASTQs.**
 
-`spurfowl` (`v0.3.5`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.1.6`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 12`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.8 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
+`spurfowl` (`v0.4.3`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.3.1`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 16`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.5 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
 
 <br clear="right" />
 
@@ -22,7 +22,7 @@
 - **Deterministic deduplication & local haplotype realignment:** Collapses PCR and optical duplicates in a single streaming pass, then performs local `k=31/21` de Bruijn assembly and fragment-level Pair-HMM scoring in active tiles to call SNVs, MNVs, 1–60+ bp indels, and ITDs.
 - **DNA-specific variant modeling & annotation:** Models FFPE (`C>T`/`G>A`) and 8-oxoG (`G>T`/`C>A`) orientation bias, strand bias, diploid genotypes, somatic TLOD/NLOD, and optional zero-FASTA GENCODE `MANE_Select` ORF, `c.`/`p.` HGVS, canonical splice, and 50-nt EJC NMD annotation (`--gtf`).
 - **CNV, biomarkers, and `.sprof` checkpoints:** Calls allele-specific CNV, acquired LOH, purity/ploidy, focal amplifications and homozygous deletions, somatic TMB, MSI, native pure-Rust reference-free contamination estimation (analogous to the sequence-only likelihood model of VerifyBamID, with no BAM or external dependency), and chrX/chrY DNA sex QC. Optional `.sprof` checkpoints allow rapid `compare` re-analysis.
-- **Zero-setup forensic QC & 4-way cohort kinship:** Runs embedded GRCh38 DepMap/CCLE authentication (`2,000` FP SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse incl. HeLa, HEK293T, GM12878 + 10 Ewing sarcoma lines) plus 8 *Mycoplasma* species, 6 lab/oncogenic viruses, and 17 PerturbAtlas vector cassettes out of the box (pass `-d <.gann>` for full gnomAD/ClinVar/PoN/PDX-mouse annotation, or `--no-qc` to skip). Use `spurfowl qc` for standalone alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE), and `cohort-qc` for cross-assay kinship across `spurfowl`, `loris`, `langur`, and `drongo`.
+- **Zero-setup forensic QC & 4-way cohort kinship:** Runs embedded GRCh38 DepMap/CCLE authentication (`4,000` FP SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse incl. HeLa, HEK293T, GM12878 + 10 Ewing sarcoma lines) plus a `35`-taxon microbial, viral, and cross-species panel and 17 PerturbAtlas vector cassettes out of the box (pass `-d <.gann>` for full gnomAD/ClinVar/PoN annotation, or `--no-qc` to skip). Use `spurfowl qc` for standalone alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE), and `cohort-qc` for cross-assay kinship across `spurfowl`, `loris`, `langur`, and `drongo`.
 
 ---
 
@@ -120,9 +120,10 @@ Evaluated with [`eval_giab.py`](benchmarks/eval_giab.py) and [`eval_hap_equiv.py
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `v0.1.0` | Trimmed exact-allele | 98.98% / 97.61% | 98.29% | 93.38% / 89.90% | 91.61% | 98.01% | 99.37% | 189.8 s (`-t 8`) | 1.63 GiB |
 | `v0.2.0` | Local hap-equiv\* | 99.00% / 97.63% | 98.30% | 96.34% / 90.88% | 93.53% | 98.10% | 99.39% | 48.8 s (`-t 8`) / 36.8 s (`-t 12`) | 1.08 GiB |
-| **`v0.3.0`** | **Trimmed exact-allele** | **99.00% / 97.62%** | **98.30%** | **95.77% / 90.35%** | **92.98%** | **98.08%** | **99.39%** | **45.74 s (`-t 8`) / 33.89 s (`-t 12`)** | **1.08 GiB** *(1.12 GiB @ `-t 12`)* |
+| `v0.3.0` | Trimmed exact-allele | 99.00% / 97.62% | 98.30% | 95.77% / 90.35% | 92.98% | 98.08% | 99.39% | 45.74 s (`-t 8`) / 33.89 s (`-t 12`) | 1.08 GiB *(1.12 GiB @ `-t 12`)* |
+| **`v0.4.3`** | **Trimmed exact-allele** | **98.99% / 97.62%** | **98.30%** | **95.35% / 90.88%** | **93.06%** | **98.08%** | **99.38%** | **31.74 s (`-t 8`) / 23.73 s (`-t 12`)** | **1.33 GiB** *(1.43 GiB @ `-t 12`, `0` evicted)* |
 
-*\*`eval_hap_equiv.py` is a lightweight allele-level local haplotype-equivalence approximation (not full diploid `rtg vcfeval` / `hap.py`). `-t 8` and `-t 12` (`550k PE/s`) produce bit-identical outputs.*
+*\*`eval_hap_equiv.py` is a lightweight allele-level local haplotype-equivalence approximation (not full diploid `rtg vcfeval` / `hap.py`). `-t 8`, `-t 12` (`786k PE/s`), and `-t 16` produce 11/11 SHA-256 bit-identical outputs.*
 
 - **Capture & QC:** `Mapped 92.15%`, `On-target 63.75%`, `Decoy 7.13%`, `Duplicates 8.70%`, `Adapter-trimmed 3.69%`, `PolyG-trimmed 0.51%`, `Mean/Median DP 55.1× / 49.0×`, `≥10× 98.00%`, `≥20× 92.42%`, `Fold80 1.84`, `Insert median 253 bp`, `Ti/Tv 2.261`, `MSI 1.73% (MSS)`, `XY_Male`, `0` focal CNVs, `Arena_Dropped = 0`.
 
@@ -133,7 +134,8 @@ Evaluated with [`eval_seqc2.py`](benchmarks/eval_seqc2.py) on `grch38_gencode_v5
 | Version | SNV Prec / Rec | **SNV F1** | SNV FP | **Indel TP / FP** | Swap-QC | Sex QC (T / N) | Purity / Ploidy | Wall Time (`-t 8`) | Peak Footprint |
 |---|---:|---:|---:|---|---|---|---|---:|---:|
 | `v0.1.0` | 93.55% / 64.12% *(66.5% w/ MNVs)* | 76.08% | 26 | 10 / 5 *(40.4 Mb)* | `Same_Donor_Tumor_LOH` | `XX_Female` / `XX_Female` | 1.00 / 2.80 | 644.1 s | 1.49 GiB |
-| **`v0.2.0`** | **93.77% / 63.95%** *(66.33% w/ MNVs)* | **76.04%** | **25** | **10 / 5** *(40.4 Mb)* · **8 / 1** *(32.8 Mb CDS)* | **`Same_Donor_Tumor_LOH`** | **`XX_Female` / `XO_or_LOY`**† | **1.00 / 2.80** | **184.7 s** *(3.08 min)* | **1.47 GiB** |
+| `v0.2.0` | 93.77% / 63.95% *(66.33% w/ MNVs)* | 76.04% | 25 | 10 / 5 *(40.4 Mb)* · 8 / 1 *(32.8 Mb CDS)* | `Same_Donor_Tumor_LOH` | `XX_Female` / `XO_or_LOY`† | 1.00 / 2.80 | 184.7 s (`-t 12`) | 1.47 GiB |
+| **`v0.4.3`** | **91.33% / 66.33%** *(69.05% w/ MNVs)* | **76.85%** | **37** | **17 / 7** *(70.83% F1, 40.4 Mb)* | **`Related_or_Contaminated`** | **`XX_Female` / `XO_or_LOY`**† | **1.00 / 2.80** | **110.8 s (`-t 12`)** *(1.85 min)* | **1.25 GiB** |
 
 *†Germline calling on the matched normal eliminates low-MAPQ chrX paralog false-hets, recovering `HCC1395BL`'s published monosomy X (`45,X`) karyotype.*
 

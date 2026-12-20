@@ -386,7 +386,10 @@ pub struct ActiveRegionCollector {
     /// Optional forced `(target_id, tile_idx)` set populated from Tumor haplotype probes in
     /// `spurfowl somatic` so Matched Normal buffers reads even when linear alignment shows 0 indels.
     pub forced_tiles: FxHashSet<(u32, u32)>,
-    /// Per-target starting bit offset into `active_tile_bitmap` (`len == num_targets + 1` when
+    /// Starting `target_id` represented by `tile_bit_offsets[0]` (`0` for whole-index collectors,
+    /// `target_start` for target-sharded collectors).
+    tile_bit_target_base: u32,
+    /// Per-target starting bit offset into `active_tile_bitmap` (`len == shard_targets + 1` when
     /// constructed with an index, empty otherwise).
     tile_bit_offsets: Vec<u32>,
     /// Compact 1-bit-per-tile (~71 KB on human WES) monotonic presence bitmap for `tiles ∪ forced_tiles`,
@@ -409,6 +412,7 @@ impl Default for ActiveRegionCollector {
             arena_evicted_tiles: 0,
             arena_dropped_reads: 0,
             forced_tiles: FxHashSet::default(),
+            tile_bit_target_base: 0,
             tile_bit_offsets: Vec::new(),
             active_tile_bitmap: Vec::new(),
             eviction_cooldown: 0,
@@ -452,19 +456,49 @@ impl ActiveRegionCollector {
         probes: &[TumorHaplotypeProbe],
         max_global_bytes: usize,
     ) -> Self {
-        let mut col = Self::with_forced_probes_and_limit(probes, max_global_bytes);
+        Self::with_index_target_range_forced_probes_and_limit(
+            idx,
+            0,
+            idx.targets().len(),
+            probes,
+            max_global_bytes.max(1024 * 1024),
+        )
+    }
+
+    /// Create a target-sharded collector scoped to `target_id in [target_start, target_end)`,
+    /// storing only bitmap bits and forced tiles for that disjoint target slice.
+    pub fn with_index_target_range_forced_probes_and_limit(
+        idx: &MmapIndex,
+        target_start: usize,
+        target_end: usize,
+        probes: &[TumorHaplotypeProbe],
+        max_shard_bytes: usize,
+    ) -> Self {
         let targets = idx.targets();
-        let mut offsets = Vec::with_capacity(targets.len() + 1);
+        let t_s = target_start.min(targets.len());
+        let t_e = target_end.clamp(t_s, targets.len());
+        let mut forced_tiles = FxHashSet::default();
+        for p in probes {
+            let tid = p.target_id as usize;
+            if tid >= t_s && tid < t_e && p.win_e > p.win_s {
+                let tile_s = p.win_s / ACTIVE_TILE_BP;
+                let tile_e = p.win_e.saturating_sub(1) / ACTIVE_TILE_BP;
+                for tidx in tile_s..=tile_e {
+                    forced_tiles.insert((p.target_id, tidx));
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity((t_e - t_s) + 1);
         let mut total_bits = 0u32;
-        for t in targets {
+        for t in &targets[t_s..t_e] {
             offsets.push(total_bits);
             let n_tiles = (t.seq_len / ACTIVE_TILE_BP).saturating_add(1);
             total_bits = total_bits.saturating_add(n_tiles);
         }
         offsets.push(total_bits);
         let mut bitmap = vec![0u8; (total_bits as usize).div_ceil(8)];
-        for &(tid, tidx) in &col.forced_tiles {
-            let tu = tid as usize;
+        for &(tid, tidx) in &forced_tiles {
+            let tu = (tid as usize).saturating_sub(t_s);
             if tu + 1 < offsets.len() {
                 let b = offsets[tu] as usize + tidx as usize;
                 if b < offsets[tu + 1] as usize {
@@ -472,14 +506,56 @@ impl ActiveRegionCollector {
                 }
             }
         }
-        col.tile_bit_offsets = offsets;
-        col.active_tile_bitmap = bitmap;
-        col
+        Self {
+            forced_tiles,
+            max_global_bytes: max_shard_bytes.max(128 * 1024),
+            tile_bit_target_base: t_s as u32,
+            tile_bit_offsets: offsets,
+            active_tile_bitmap: bitmap,
+            ..Self::default()
+        }
+    }
+
+    /// Deterministically merge target-disjoint sharded collectors in shard order into a single
+    /// collector ready for `assemble_all_active_regions_with_probes`.
+    pub fn merge_disjoint_shards(shards: Vec<Self>) -> Self {
+        if shards.is_empty() {
+            return Self::default();
+        }
+        if shards.len() == 1 {
+            return shards.into_iter().next().unwrap();
+        }
+        let total_tiles: usize = shards.iter().map(|s| s.tiles.len()).sum();
+        let total_targets: usize = shards.iter().map(|s| s.target_arena_bytes.len()).sum();
+        let total_forced: usize = shards.iter().map(|s| s.forced_tiles.len()).sum();
+        let mut merged = Self {
+            tiles: FxHashMap::with_capacity_and_hasher(total_tiles, Default::default()),
+            target_arena_bytes: FxHashMap::with_capacity_and_hasher(
+                total_targets,
+                Default::default(),
+            ),
+            forced_tiles: FxHashSet::with_capacity_and_hasher(total_forced, Default::default()),
+            max_global_bytes: shards
+                .iter()
+                .fold(0usize, |acc, s| acc.saturating_add(s.max_global_bytes)),
+            ..Self::default()
+        };
+        for s in shards {
+            merged.tiles.extend(s.tiles);
+            merged.target_arena_bytes.extend(s.target_arena_bytes);
+            merged.forced_tiles.extend(s.forced_tiles);
+            merged.total_arena_bytes = merged.total_arena_bytes.saturating_add(s.total_arena_bytes);
+            merged.arena_evicted_tiles =
+                merged.arena_evicted_tiles.saturating_add(s.arena_evicted_tiles);
+            merged.arena_dropped_reads =
+                merged.arena_dropped_reads.saturating_add(s.arena_dropped_reads);
+        }
+        merged
     }
 
     #[inline]
     fn tile_bit_idx(&self, target_id: u32, tile_idx: u32) -> Option<usize> {
-        let tid = target_id as usize;
+        let tid = target_id.checked_sub(self.tile_bit_target_base)? as usize;
         if tid + 1 >= self.tile_bit_offsets.len() {
             return None;
         }

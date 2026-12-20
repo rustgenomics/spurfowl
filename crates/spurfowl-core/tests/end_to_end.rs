@@ -2228,3 +2228,192 @@ fn test_tumor_only_gnomad_indel_filtered_and_excluded_from_tmb() {
         tmb.pass_somatic_total
     );
 }
+
+#[test]
+fn test_target_sharded_parallel_merge_determinism_1_vs_4_vs_8() {
+    use flate2::read::MultiGzDecoder;
+    use spurfowl_core::dedup::UmiMode;
+    use spurfowl_core::variants::write_variants_vcf_gz;
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    // 16 targets across 2 chromosomes -> exercises all 8 target shards in `ShardPartition`.
+    let mut chr1 = gen_dna(2026_1220, 40_000);
+    let chr2 = gen_dna(2026_1221, 40_000);
+    // Plant a 14-bp mononucleotide MSI locus inside target 1 (chr1:3200..3214)
+    chr1[3200..3214].fill(b'A');
+
+    let mut targets = Vec::new();
+    let mut c1_starts = Vec::new();
+    for i in 0..8usize {
+        // Place target 2 close enough to target 1 (400 bp gap, unmerged at pad=150) so a
+        // 500-bp fragment spans target 1 (shard 0) -> target 2 (shard 1) as a cross-shard pair!
+        let s = if i == 2 { 5_900 } else { 1_000 + i * 3_500 };
+        c1_starts.push(s);
+        targets.push(TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: s as u32 + 1,
+            end_1based: (s + 1_000) as u32,
+            gene_name: format!("G1_{i}"),
+        });
+    }
+    for i in 0..8usize {
+        let s = 1_000 + i * 3_500;
+        targets.push(TargetIntervalInput {
+            chrom: "chr2".into(),
+            start_1based: s as u32 + 1,
+            end_1based: (s + 1_000) as u32,
+            gene_name: format!("G2_{i}"),
+        });
+    }
+    let sidx = dir.path().join("sharded.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), chr1.clone()), ("chr2".into(), chr2.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 150,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+    assert_eq!(idx.targets().len(), 16);
+
+    let flip = |b: u8| match b {
+        b'A' => b'G',
+        b'G' => b'A',
+        b'C' => b'T',
+        _ => b'C',
+    };
+    // Plant an SNV on chr1 target 0 (pos 1500), a 3-bp deletion on chr1 target 3 (pos 11900),
+    // and an SNV on chr2 target 12 (pos 15500).
+    let mut hap_snv1 = chr1.clone();
+    hap_snv1[1499] = flip(chr1[1499]);
+    let mut hap_del = Vec::with_capacity(chr1.len() - 3);
+    hap_del.extend_from_slice(&chr1[..11_899]);
+    hap_del.extend_from_slice(&chr1[11_902..]);
+    let mut hap_snv2 = chr2.clone();
+    hap_snv2[15_499] = flip(chr2[15_499]);
+
+    let r1_path = dir.path().join("sharded_r1.fq");
+    let r2_path = dir.path().join("sharded_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&r1_path).unwrap());
+        let mut w2 = BufWriter::new(File::create(&r2_path).unwrap());
+        // Emit reads spanning all 16 targets, including UMI duplicate families & overlapping mates
+        for (i, &s1) in c1_starts.iter().enumerate() {
+            let s2 = 1_000 + i * 3_500;
+            emit_uniform_pe_coverage(&mut w1, &mut w2, &format!("C1R{i}"), &chr1, s1 + 250, s1 + 650, 20, 120, 185, None);
+            emit_uniform_pe_coverage(&mut w1, &mut w2, &format!("C2R{i}"), &chr2, s2 + 250, s2 + 650, 20, 120, 185, None);
+        }
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "SNV1", &hap_snv1, 1380, 1520, 20, 120, 185, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "DEL3", &hap_del, 11_780, 11_920, 20, 120, 185, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "SNV2", &hap_snv2, 15_380, 15_520, 20, 120, 185, None);
+
+        // Emit explicit UMI duplicate family (same UMI suffix) + cross-shard concordant pairs
+        // spanning target 1 (shard 0: 4351..5650) and target 2 (shard 1: 5751..7050),
+        // plus SingleMapped pairs (R2 unmappable poly-N).
+        let frag_umi = &hap_snv1[1410..1595];
+        for dup_i in 0..4usize {
+            let name = format!("UMI_{dup_i}:ACGTACGT");
+            write_pe_reads(&mut w1, &mut w2, &name, frag_umi, 120, true, b'I');
+        }
+        let cross_frag = &chr1[5_460..5_960]; // 500 bp insert: R1 on target 1, R2 on target 2
+        for cx in 0..4usize {
+            let name = format!("XSHARD_{cx}:CCCCGGGG");
+            write_pe_reads(&mut w1, &mut w2, &name, cross_frag, 120, true, b'I');
+        }
+        let r1_seq = &chr1[4600..4720];
+        let r2_unmap = vec![b'N'; 120];
+        let q120 = vec![b'I'; 120];
+        for sm in 0..4usize {
+            writeln!(w1, "@SM_{sm}:TTTTAAAA/1").unwrap();
+            w1.write_all(r1_seq).unwrap();
+            writeln!(w1, "\n+").unwrap();
+            w1.write_all(&q120).unwrap();
+            writeln!(w1).unwrap();
+            writeln!(w2, "@SM_{sm}:TTTTAAAA/2").unwrap();
+            w2.write_all(&r2_unmap).unwrap();
+            writeln!(w2, "\n+").unwrap();
+            w2.write_all(&q120).unwrap();
+            writeln!(w2).unwrap();
+        }
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    let run_with_threads = |n_threads: usize| -> (spurfowl_core::pileup::ProfileResult, String) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let prof = run_single_pass_profile(
+                &idx,
+                None,
+                None,
+                &ProfileConfig {
+                    r1: r1_path.clone(),
+                    r2: Some(r2_path.clone()),
+                    umi_mode: UmiMode::ColonSuffix,
+                    dedup: true,
+                    adapter_trim: true,
+                    max_arena_bytes: 1024 * 1024, // Tight 1 MiB total -> 128 KiB/shard
+                    ..ProfileConfig::default()
+                },
+            )
+            .unwrap();
+            let calls = call_variants(
+                &idx,
+                &prof,
+                None,
+                None,
+                None,
+                &VariantCallConfig::for_mode(CallingMode::Germline),
+            );
+            let vcf_path = dir.path().join(format!("sharded_t{n_threads}.vcf.gz"));
+            write_variants_vcf_gz(&vcf_path, &idx, "SHARD_TEST", &calls).unwrap();
+            let mut vcf_txt = String::new();
+            MultiGzDecoder::new(File::open(&vcf_path).unwrap())
+                .read_to_string(&mut vcf_txt)
+                .unwrap();
+            (prof, vcf_txt)
+        })
+    };
+
+    let (p1, vcf1) = run_with_threads(1);
+    let (p4, vcf4) = run_with_threads(4);
+    let (p8, vcf8) = run_with_threads(8);
+
+    assert!(
+        vcf1.lines().any(|l| !l.starts_with('#') && l.contains("\tPASS\t")),
+        "Expected PASS calls in sharded determinism test"
+    );
+    for (label, p, vcf) in [("t4", &p4, &vcf4), ("t8", &p8, &vcf8)] {
+        assert_eq!(vcf, &vcf1, "VCF mismatch between -t 1 and -{label}");
+        assert_eq!(p.target_depth, p1.target_depth, "target_depth mismatch -{label}");
+        assert_eq!(p.depth_overflow, p1.depth_overflow, "depth_overflow mismatch -{label}");
+        assert_eq!(p.target_read_counts, p1.target_read_counts, "target_read_counts mismatch -{label}");
+        assert_eq!(p.target_base_counts, p1.target_base_counts, "target_base_counts mismatch -{label}");
+        assert_eq!(p.qc.total_fragments, p1.qc.total_fragments, "total_fragments mismatch -{label}");
+        assert_eq!(p.qc.mapped_fragments, p1.qc.mapped_fragments, "mapped_fragments mismatch -{label}");
+        assert_eq!(p.qc.duplicate_fragments, p1.qc.duplicate_fragments, "duplicate_fragments mismatch -{label}");
+        assert_eq!(p.qc.umi_tagged_fragments, p1.qc.umi_tagged_fragments, "umi_tagged_fragments mismatch -{label}");
+        assert_eq!(p.qc.on_core_target_reads, p1.qc.on_core_target_reads, "on_core_target_reads mismatch -{label}");
+        assert_eq!(p.qc.on_padded_only_reads, p1.qc.on_padded_only_reads, "on_padded_only_reads mismatch -{label}");
+        assert_eq!(p.qc.low_mapq_reads, p1.qc.low_mapq_reads, "low_mapq_reads mismatch -{label}");
+        assert_eq!(p.qc.arena_evicted_tiles, p1.qc.arena_evicted_tiles, "arena_evicted_tiles mismatch -{label}");
+        assert_eq!(p.qc.arena_dropped_reads, p1.qc.arena_dropped_reads, "arena_dropped_reads mismatch -{label}");
+        assert_eq!(p.qc.insert_hist, p1.qc.insert_hist, "insert_hist mismatch -{label}");
+        assert_eq!(p.alt_obs.len(), p1.alt_obs.len(), "alt_obs len mismatch -{label}");
+        assert_eq!(p.assembled_variants.len(), p1.assembled_variants.len(), "assembled_variants len mismatch -{label}");
+        assert_eq!(p.msi_counts.len(), p1.msi_counts.len(), "msi_counts len mismatch -{label}");
+        for (a, b) in p.msi_counts.iter().zip(p1.msi_counts.iter()) {
+            assert_eq!(a.total_spanning, b.total_spanning, "msi total_spanning mismatch -{label}");
+            assert_eq!(a.len_hist, b.len_hist, "msi len_hist mismatch -{label}");
+        }
+    }
+}

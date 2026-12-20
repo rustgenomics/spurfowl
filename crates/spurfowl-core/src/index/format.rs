@@ -907,12 +907,8 @@ impl MmapIndex {
             chrom_lookup.entry(canonical_chrom(cname)).or_insert(i as u32);
         }
         idx.chrom_lookup = chrom_lookup;
-        idx.target_bloom = BlockedBloom::build(
-            idx.header.target_bucket_bits,
-            idx.target_min_bucket_offsets(),
-            idx.target_min_keys(),
-            16 * 1024 * 1024,
-        );
+        // Skip building `target_bloom` (16 MiB): on WES (>90% on-target), direct bucket-offset
+        // lookup avoids an extra 16 MiB LLC miss per minimizer and cuts index open latency/RAM.
         idx.decoy_bloom = BlockedBloom::build(
             idx.header.decoy_bucket_bits,
             idx.decoy_min_bucket_offsets(),

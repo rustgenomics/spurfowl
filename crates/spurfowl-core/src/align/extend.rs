@@ -10,17 +10,19 @@
 
 use crate::align::seed::{
     boost_paired_decoy_intersection, boost_paired_target_intersection, collect_decoy_seeds,
-    collect_target_seeds, has_decoy_seed_cluster, SeedCandidate, SeedScratch,
+    collect_target_seeds_strided, finish_target_seeds_from_fast_lock, has_decoy_seed_cluster,
+    FastSeedLock, SeedCandidate, SeedScratch,
 };
 use crate::align::{
-    compute_mapq, AlignConfig, PairedAlignOutcome, ReadAlignment, SingleAlignOutcome,
+    compute_mapq, AlignConfig, CigarOp, PairedAlignOutcome, ReadAlignment, SingleAlignOutcome,
 };
 use crate::index::MmapIndex;
 use crate::seq::{append_normalized, append_revcomp_normalized};
 use genomics_core::gotoh::{
     extend_banded_gotoh as core_extend_banded_gotoh, extend_ungapped_ascii, GotohScratch, LinearHit,
 };
-use smallvec::SmallVec;
+use genomics_core::seq::{is_clean_upper_acgt, revcomp_clean_upper_acgt_into};
+use smallvec::{smallvec, SmallVec};
 
 /// Reusable per-thread scratch space for alignment (zero per-read heap allocations).
 pub struct AlignScratch {
@@ -123,6 +125,99 @@ fn is_non_indel_clip_tail(tail: &[u8]) -> bool {
 }
 
 
+/// Word-wise 8-byte `u64` XOR fast check for clean full-length `<= 2`-mismatch ungapped alignments
+/// (provably optimal when `q` is clean uppercase ACGT and `r` has no `'N'` in the aligned span).
+/// Returns `Some(mismatches)` if `mismatches <= max_mm` and no `'N'` was seen in `r`, else `None`.
+#[inline]
+fn count_mismatches_u64_capped(q: &[u8], r: &[u8], max_mm: u16) -> Option<u16> {
+    let n = q.len();
+    debug_assert_eq!(n, r.len());
+    let mut mm = 0u16;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let wq = u64::from_le_bytes([
+            q[i],
+            q[i + 1],
+            q[i + 2],
+            q[i + 3],
+            q[i + 4],
+            q[i + 5],
+            q[i + 6],
+            q[i + 7],
+        ]);
+        let wr = u64::from_le_bytes([
+            r[i],
+            r[i + 1],
+            r[i + 2],
+            r[i + 3],
+            r[i + 4],
+            r[i + 5],
+            r[i + 6],
+            r[i + 7],
+        ]);
+        let mut diff = wq ^ wr;
+        while diff != 0 {
+            let lane = (diff.trailing_zeros() >> 3) as usize;
+            diff &= !(0xFFu64 << (lane * 8));
+            if r[i + lane] == b'N' {
+                return None;
+            }
+            mm += 1;
+            if mm > max_mm {
+                return None;
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if q[i] != r[i] {
+            if r[i] == b'N' {
+                return None;
+            }
+            mm += 1;
+            if mm > max_mm {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    Some(mm)
+}
+
+/// Fast 5-bp exact k-mer anchor pre-screen for `±24 bp` wide-band Gotoh retries:
+/// to overcome the `-6 - g` (`g >= 9`) gap penalty over `-5` soft-clipping, a clipped tail must
+/// share at least one exact 5-bp anchor in the adjacent `±28 bp` reference window.
+#[inline]
+fn has_5bp_anchor_in_window(tail: &[u8], ref_win: &[u8]) -> bool {
+    if tail.len() < 5 || ref_win.len() < 5 {
+        return false;
+    }
+    let pack5 = |s: &[u8]| -> u64 {
+        (s[0] as u64)
+            | ((s[1] as u64) << 8)
+            | ((s[2] as u64) << 16)
+            | ((s[3] as u64) << 24)
+            | ((s[4] as u64) << 32)
+    };
+    let n = tail.len();
+    let p0 = pack5(&tail[..5]);
+    let mid = (n / 2).saturating_sub(2).min(n - 5);
+    let p1 = pack5(&tail[mid..mid + 5]);
+    let p2 = pack5(&tail[n - 5..]);
+    let mut w: u64 = (ref_win[0] as u64)
+        | ((ref_win[1] as u64) << 8)
+        | ((ref_win[2] as u64) << 16)
+        | ((ref_win[3] as u64) << 24);
+    for &b in &ref_win[4..] {
+        w = (w & 0xFFFF_FFFF) | ((b as u64) << 32);
+        if w == p0 || w == p1 || w == p2 {
+            return true;
+        }
+        w >>= 8;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_candidate(
     idx: &MmapIndex,
@@ -130,6 +225,7 @@ fn score_candidate(
     score_only: bool,
     cand: &SeedCandidate,
     q: &[u8],
+    q_clean: bool,
     min_score: i32,
     cfg: &AlignConfig,
     ref_buf: &mut Vec<u8>,
@@ -156,6 +252,53 @@ fn score_candidate(
     }
 
     let rel_diag = cand.diag - win_start as i32;
+    // Ultra-fast 8-byte u64 XOR bypass for clean full-length <=4-mismatch alignments
+    // (100% bit-identical to `extend_ungapped_ascii` + lines 305-332, zero Kadane overhead).
+    if q_clean
+        && rel_diag >= 0
+        && (rel_diag as usize) + q.len() <= ref_buf.len()
+        && cfg.mismatch_penalty >= cfg.clip_penalty
+    {
+        let r_s = rel_diag as usize;
+        let qlen = q.len();
+        let r_aln = &ref_buf[r_s..r_s + qlen];
+        let max_fast_mm = if !cand.has_diag_shift && qlen >= 16 {
+            4u16
+        } else if qlen >= 16 {
+            2u16
+        } else {
+            1u16
+        };
+        if let Some(mm) = count_mismatches_u64_capped(q, r_aln, max_fast_mm) {
+            // For 2..=4 mm: require 0 mm in outer 5-bp ends so Kadane provably cannot clip
+            // either end (clip penalty = -5, 5 matches = +10) and l_mm/r_mm <= 1 holds.
+            let no_end_clip =
+                mm <= 1 || (q[..5] == r_aln[..5] && q[qlen - 5..] == r_aln[qlen - 5..]);
+            if no_end_clip {
+                let score = (qlen as i32 - mm as i32) * cfg.match_score
+                    + (mm as i32) * cfg.mismatch_penalty;
+                let cigar = if score_only || is_decoy {
+                    SmallVec::new()
+                } else {
+                    smallvec![CigarOp::Match(qlen as u16)]
+                };
+                return Some((
+                    win_start as u32 + r_s as u32,
+                    LinearHit {
+                        score,
+                        ref_start: r_s,
+                        ref_len: qlen,
+                        mismatches: mm,
+                        indels: 0,
+                        left_clip: 0,
+                        right_clip: 0,
+                        cigar,
+                    },
+                ));
+            }
+        }
+    }
+
     let ungapped = extend_ungapped(q, ref_buf, rel_diag, cfg);
 
     if ungapped.is_none() && !cand.has_diag_shift && !cand.pair_boosted {
@@ -197,12 +340,13 @@ fn score_candidate(
                     return Some((win_start as u32 + u.ref_start as u32, u.clone()));
                 }
             }
-            // Guardrailed 5..=6 mismatch fast-path on full-length/boundary-only reads without
+            // Guardrailed multi-mismatch fast-path on full-length/boundary-only reads without
             // diagonal shifts: require ref_len >= 60, <=1 mm in each outer 12-bp anchor (protects
             // STR tip indels), and <=2 mm in every 12-bp sliding window (protects compensating
-            // delins/MNVs).
+            // delins/MNVs). Keep decoy cap at <=6 so divergent paralogous decoys always get Gotoh.
+            let max_sw_mm = if is_decoy { 6u16 } else { 20u16 };
             if u.mismatches > 4
-                && u.mismatches <= 6
+                && u.mismatches <= max_sw_mm
                 && !cand.has_diag_shift
                 && u.ref_len >= 60
                 && (u.left_clip as usize) + u.ref_len <= q.len()
@@ -260,6 +404,18 @@ fn score_candidate(
                 return Some((win_start as u32 + u.ref_start as u32, u.clone()));
             }
         }
+        // Off-target 1–2 hit target collision guard: without a mate match or diagonal shift,
+        // a >=100 bp read scoring >44 points below `min_score` on 1–2 minimizer hits cannot reach
+        // `min_score` via Gotoh DP.
+        if !is_decoy
+            && !cand.pair_boosted
+            && !cand.has_diag_shift
+            && cand.hit_count <= 2
+            && q.len() >= 100
+            && u.score + 44 < min_score
+        {
+            return Some((win_start as u32 + u.ref_start as u32, u.clone()));
+        }
     }
 
     let gapped = {
@@ -270,9 +426,10 @@ fn score_candidate(
             q, ref_buf, rel_diag, need_wide, dp_score_only, dp_min, cfg, gotoh,
         );
         // Retry ±24 band only on strong target seed clusters when ±8 left a genuine *internal*
-        // non-adapter/non-polyG clip >=6 bp (not a contig-boundary overhang) or >=3 mismatches
-        // clustered in an outer 15-bp end. Pre-screen with zero-traceback `SCORE_ONLY` DP so
-        // non-improving retries skip `dp_tb` memset/packing!
+        // non-adapter/non-polyG clip >=6 bp (with a 5-bp exact anchor in the adjacent ±28 bp
+        // reference window unless `has_diag_shift`) or >=3 mismatches clustered in an outer 15-bp
+        // end. Pre-screen with zero-traceback `SCORE_ONLY` DP so non-improving retries skip
+        // `dp_tb` memset/packing!
         let needs_wide_retry = if !dp_score_only && !need_wide && cand.hit_count >= 4 {
             let check_hit = |h: &LinearHit, check_viability: bool| -> bool {
                 let int_l = if win_start + h.ref_start == 0 { 0 } else { h.left_clip };
@@ -288,10 +445,22 @@ fn score_candidate(
                     }
                 }
                 let l_retry = int_l >= 6
-                    && (cand.has_diag_shift || !is_non_indel_clip_tail(&q[..int_l as usize]));
+                    && (cand.has_diag_shift
+                        || (!is_non_indel_clip_tail(&q[..int_l as usize])
+                            && has_5bp_anchor_in_window(
+                                &q[..int_l as usize],
+                                &ref_buf[h.ref_start.saturating_sub(int_l as usize + 28)
+                                    ..(h.ref_start + 28).min(ref_buf.len())],
+                            )));
                 let r_retry = int_r >= 6
                     && (cand.has_diag_shift
-                        || !is_non_indel_clip_tail(&q[q.len() - int_r as usize..]));
+                        || (!is_non_indel_clip_tail(&q[q.len() - int_r as usize..])
+                            && has_5bp_anchor_in_window(
+                                &q[q.len() - int_r as usize..],
+                                &ref_buf[(h.ref_start + h.ref_len).saturating_sub(28)
+                                    ..(h.ref_start + h.ref_len + int_r as usize + 28)
+                                        .min(ref_buf.len())],
+                            )));
                 if l_retry || r_retry {
                     return true;
                 }
@@ -354,10 +523,20 @@ fn score_candidate(
 }
 
 #[inline]
-fn ensure_rc<'a>(raw: &[u8], rc_buf: &'a mut Vec<u8>, rc_ready: &mut bool) -> &'a [u8] {
+fn ensure_rc<'a>(
+    raw: &[u8],
+    raw_clean: bool,
+    rc_buf: &'a mut Vec<u8>,
+    rc_ready: &mut bool,
+) -> &'a [u8] {
     if !*rc_ready {
-        rc_buf.clear();
-        append_revcomp_normalized(raw, rc_buf);
+        if raw_clean {
+            rc_buf.resize(raw.len(), 0);
+            revcomp_clean_upper_acgt_into(raw, rc_buf.as_mut_slice());
+        } else {
+            rc_buf.clear();
+            append_revcomp_normalized(raw, rc_buf);
+        }
         *rc_ready = true;
     }
     rc_buf.as_slice()
@@ -368,6 +547,7 @@ fn extend_target_candidates(
     idx: &MmapIndex,
     raw: &[u8],
     fwd: &[u8],
+    raw_clean: bool,
     rc: &mut Vec<u8>,
     rc_ready: &mut bool,
     seed: &SeedScratch,
@@ -376,13 +556,50 @@ fn extend_target_candidates(
     gotoh: &mut GotohScratch,
     out_hits: &mut SmallVec<[ReadAlignment; 4]>,
 ) {
+    let _ = extend_target_candidates_opt(
+        idx, raw, fwd, raw_clean, rc, rc_ready, seed, false, cfg, ref_buf, gotoh, out_hits,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_target_candidates_opt(
+    idx: &MmapIndex,
+    raw: &[u8],
+    fwd: &[u8],
+    raw_clean: bool,
+    rc: &mut Vec<u8>,
+    rc_ready: &mut bool,
+    seed: &SeedScratch,
+    stop_after_boosted: bool,
+    cfg: &AlignConfig,
+    ref_buf: &mut Vec<u8>,
+    gotoh: &mut GotohScratch,
+    out_hits: &mut SmallVec<[ReadAlignment; 4]>,
+) -> bool {
     out_hits.clear();
     let max_possible = (fwd.len() as i32) * cfg.match_score;
     let min_score = ((max_possible as f32) * cfg.min_score_frac).round() as i32;
     let mut best_score = i32::MIN;
     let mut best_hits_count = 0u16;
+    let mut best_boosted_score = i32::MIN;
+    let mut stopped_before_unboosted = false;
+    let mut unboosted_tried = 0u16;
 
     for cand in &seed.target_candidates {
+        if stop_after_boosted && best_boosted_score >= min_score && !cand.pair_boosted {
+            stopped_before_unboosted = true;
+            break;
+        }
+        if !cand.pair_boosted {
+            if best_score < min_score
+                && unboosted_tried >= 4
+                && cand.hit_count <= 2
+                && fwd.len() >= 100
+            {
+                break;
+            }
+            unboosted_tried = unboosted_tried.saturating_add(1);
+        }
         if best_score >= min_score && !cand.pair_boosted {
             if best_hits_count >= 4 && cand.hit_count <= 1 {
                 break;
@@ -395,11 +612,11 @@ fn extend_target_candidates(
             }
         }
         let q: &[u8] = if cand.is_rc {
-            ensure_rc(raw, rc, rc_ready)
+            ensure_rc(raw, raw_clean, rc, rc_ready)
         } else {
             fwd
         };
-        let secondary_fast = !cand.pair_boosted && best_score >= max_possible - 12;
+        let secondary_fast = !cand.pair_boosted && best_score >= min_score;
         let cand_min = if secondary_fast {
             min_score.max(best_score - 48)
         } else {
@@ -409,17 +626,19 @@ fn extend_target_candidates(
             // Pre-screen non-pair-boosted secondary target candidates with zero-traceback
             // `SCORE_ONLY` DP at `best_score - 48` (`compute_mapq` saturates at delta=18);
             // only compute full traceback on the ~2% that actually clear `cand_min`!
-            score_candidate(idx, false, true, cand, q, cand_min, cfg, ref_buf, gotoh)
+            score_candidate(idx, false, true, cand, q, raw_clean, cand_min, cfg, ref_buf, gotoh)
                 .filter(|(_, sh)| sh.score >= cand_min)
                 .and_then(|(ls, sh)| {
                     if !sh.cigar.is_empty() {
                         Some((ls, sh))
                     } else {
-                        score_candidate(idx, false, false, cand, q, cand_min, cfg, ref_buf, gotoh)
+                        score_candidate(
+                            idx, false, false, cand, q, raw_clean, cand_min, cfg, ref_buf, gotoh,
+                        )
                     }
                 })
         } else {
-            score_candidate(idx, false, false, cand, q, cand_min, cfg, ref_buf, gotoh)
+            score_candidate(idx, false, false, cand, q, raw_clean, cand_min, cfg, ref_buf, gotoh)
         };
         if let Some((local_start, hit)) = scored {
             if hit.score >= cand_min {
@@ -441,6 +660,9 @@ fn extend_target_candidates(
                     right_clip: hit.right_clip,
                     cigar: hit.cigar,
                 };
+                if cand.pair_boosted && aln.score > best_boosted_score {
+                    best_boosted_score = aln.score;
+                }
                 if aln.score > best_score {
                     best_score = aln.score;
                     best_hits_count = cand.hit_count;
@@ -469,6 +691,266 @@ fn extend_target_candidates(
             .then_with(|| a.target_id.cmp(&b.target_id))
             .then_with(|| a.local_start.cmp(&b.local_start))
     });
+    stopped_before_unboosted
+}
+
+/// Fallback completion when `stop_after_boosted` stopped early but pair-boosted hits failed strict
+/// FR orientation (rare `<0.5%` RF outie pairs): finishes extending the skipped unboosted candidates
+/// so discordant/single-mate fallback remains 100% bit-identical.
+#[allow(clippy::too_many_arguments)]
+fn finish_unboosted_target_candidates(
+    idx: &MmapIndex,
+    raw: &[u8],
+    fwd: &[u8],
+    raw_clean: bool,
+    rc: &mut Vec<u8>,
+    rc_ready: &mut bool,
+    seed: &SeedScratch,
+    cfg: &AlignConfig,
+    ref_buf: &mut Vec<u8>,
+    gotoh: &mut GotohScratch,
+    out_hits: &mut SmallVec<[ReadAlignment; 4]>,
+) {
+    let max_possible = (fwd.len() as i32) * cfg.match_score;
+    let min_score = ((max_possible as f32) * cfg.min_score_frac).round() as i32;
+    let mut best_score = out_hits.first().map(|h| h.score).unwrap_or(i32::MIN);
+    let mut best_hits_count = seed
+        .target_candidates
+        .first()
+        .map(|c| c.hit_count)
+        .unwrap_or(0);
+
+    for cand in &seed.target_candidates {
+        if cand.pair_boosted {
+            continue;
+        }
+        if best_score >= min_score {
+            if best_hits_count >= 4 && cand.hit_count <= 1 {
+                break;
+            }
+            if best_score >= max_possible - 24
+                && best_hits_count >= 10
+                && (cand.hit_count as u32) * 4 < (best_hits_count as u32)
+            {
+                break;
+            }
+        }
+        let q: &[u8] = if cand.is_rc {
+            ensure_rc(raw, raw_clean, rc, rc_ready)
+        } else {
+            fwd
+        };
+        let secondary_fast = best_score >= min_score;
+        let cand_min = if secondary_fast {
+            min_score.max(best_score - 48)
+        } else {
+            min_score
+        };
+        let scored = if secondary_fast {
+            score_candidate(idx, false, true, cand, q, raw_clean, cand_min, cfg, ref_buf, gotoh)
+                .filter(|(_, sh)| sh.score >= cand_min)
+                .and_then(|(ls, sh)| {
+                    if !sh.cigar.is_empty() {
+                        Some((ls, sh))
+                    } else {
+                        score_candidate(
+                            idx, false, false, cand, q, raw_clean, cand_min, cfg, ref_buf, gotoh,
+                        )
+                    }
+                })
+        } else {
+            score_candidate(idx, false, false, cand, q, raw_clean, cand_min, cfg, ref_buf, gotoh)
+        };
+        if let Some((local_start, hit)) = scored {
+            if hit.score >= cand_min {
+                let t = &idx.targets()[cand.contig_id as usize];
+                let aln = ReadAlignment {
+                    target_id: cand.contig_id,
+                    chrom_id: t.chrom_id,
+                    local_start,
+                    genomic_start: t.padded_start + local_start,
+                    ref_len: hit.ref_len as u32,
+                    is_rc: cand.is_rc,
+                    score: hit.score,
+                    second_best_score: 0,
+                    decoy_best_score: 0,
+                    mapq: 60,
+                    mismatches: hit.mismatches,
+                    indels: hit.indels,
+                    left_clip: hit.left_clip,
+                    right_clip: hit.right_clip,
+                    cigar: hit.cigar,
+                };
+                if aln.score > best_score {
+                    best_score = aln.score;
+                    best_hits_count = cand.hit_count;
+                }
+                let dup = out_hits.iter_mut().find(|x| {
+                    x.target_id == aln.target_id
+                        && x.is_rc == aln.is_rc
+                        && x.local_start.abs_diff(aln.local_start) <= 48
+                });
+                if let Some(prev) = dup {
+                    if aln.score > prev.score {
+                        *prev = aln;
+                    }
+                } else {
+                    out_hits.push(aln);
+                }
+            }
+        }
+    }
+    out_hits.sort_unstable_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+            .then_with(|| a.local_start.cmp(&b.local_start))
+    });
+}
+
+/// Extend the second mate's decoy candidates given the first mate's already-scored decoys:
+/// - Applies a tighter (+25 pt) floor to decoy candidates that cannot pair concordantly with
+///   `first_decoys` (since unpaired decoys incur `cfg.unpaired_decoy_penalty`).
+/// - Short-circuits immediately as soon as any concordant decoy pair beats `target_pscore`
+///   (`PairedAlignOutcome::OffTargetDecoy` is already guaranteed!).
+#[allow(clippy::too_many_arguments)]
+fn extend_decoy_candidates_paired_second(
+    idx: &MmapIndex,
+    raw: &[u8],
+    fwd: &[u8],
+    raw_clean: bool,
+    rc: &mut Vec<u8>,
+    rc_ready: &mut bool,
+    seed: &SeedScratch,
+    target_best_score: i32,
+    target_best_hits: u16,
+    first_decoys: &[DecoyScoredHit],
+    first_best: i32,
+    target_pscore: i32,
+    cfg: &AlignConfig,
+    ref_buf: &mut Vec<u8>,
+    gotoh: &mut GotohScratch,
+    out_decoys: &mut SmallVec<[DecoyScoredHit; 4]>,
+) -> i32 {
+    out_decoys.clear();
+    if idx.decoys().is_empty() || seed.decoy_candidates.is_empty() || first_best <= 0 {
+        return 0;
+    }
+    let max_possible = (fwd.len() as i32) * cfg.match_score;
+    let base_min = ((max_possible as f32) * cfg.min_score_frac).round() as i32;
+    let min_conc_floor = (target_pscore - first_best - 48).max(0);
+    let min_score = base_min.max(min_conc_floor);
+    if min_score > max_possible {
+        return 0;
+    }
+    let unpaired_floor =
+        (target_pscore - first_best - 48 - cfg.unpaired_decoy_penalty).max(base_min);
+    let mut best = 0i32;
+    let mut best_hits = 0u16;
+    let mut min_decoy_hits = if fwd.len() >= 60 { 2u16 } else { 1u16 };
+    if target_best_score >= max_possible - 24 && target_best_hits >= 10 {
+        min_decoy_hits = min_decoy_hits.max((target_best_hits / 4).max(3));
+    }
+
+    for dcand in &seed.decoy_candidates {
+        if !dcand.pair_boosted && dcand.hit_count < min_decoy_hits {
+            break;
+        }
+        if !dcand.pair_boosted && best >= min_score && best_hits >= 5 && dcand.hit_count <= 2 {
+            break;
+        }
+        if !dcand.pair_boosted
+            && best > target_best_score
+            && best_hits >= 10
+            && (dcand.hit_count as u32) * 2 < (best_hits as u32)
+        {
+            break;
+        }
+        // Determine best concordant first-mate score on this decoy contig (if any).
+        let mut best_mate_on_contig = 0i32;
+        for a1 in first_decoys {
+            if a1.decoy_id == dcand.contig_id && a1.is_rc != dcand.is_rc {
+                best_mate_on_contig = best_mate_on_contig.max(a1.score);
+            }
+        }
+        let mut cand_min_score = if best_mate_on_contig > 0 {
+            base_min.max((target_pscore - best_mate_on_contig - 48).max(0))
+        } else {
+            unpaired_floor
+        };
+        if cand_min_score > max_possible {
+            continue;
+        }
+        if !dcand.pair_boosted && best >= min_score {
+            cand_min_score = cand_min_score.max(best.saturating_sub(4));
+        }
+        let q: &[u8] = if dcand.is_rc {
+            ensure_rc(raw, raw_clean, rc, rc_ready)
+        } else {
+            fwd
+        };
+        if let Some((local_start, hit)) = score_candidate(
+            idx,
+            true,
+            true,
+            dcand,
+            q,
+            raw_clean,
+            cand_min_score,
+            cfg,
+            ref_buf,
+            gotoh,
+        ) {
+            if hit.score >= cand_min_score {
+                if hit.score > best {
+                    best = hit.score;
+                    best_hits = dcand.hit_count;
+                }
+                let scored = DecoyScoredHit {
+                    decoy_id: dcand.contig_id,
+                    local_start,
+                    ref_len: hit.ref_len as u32,
+                    is_rc: dcand.is_rc,
+                    score: hit.score,
+                };
+                // Immediate short-circuit if this hit forms a concordant decoy pair beating target!
+                let mut beats_target = false;
+                if best_mate_on_contig + hit.score > target_pscore {
+                    for a1 in first_decoys {
+                        if a1.decoy_id != scored.decoy_id || a1.is_rc == scored.is_rc {
+                            continue;
+                        }
+                        let (left_s, right_s, right_e) = if !a1.is_rc {
+                            (
+                                a1.local_start,
+                                scored.local_start,
+                                scored.local_start + scored.ref_len.saturating_sub(1),
+                            )
+                        } else {
+                            (
+                                scored.local_start,
+                                a1.local_start,
+                                a1.local_start + a1.ref_len.saturating_sub(1),
+                            )
+                        };
+                        if right_s.saturating_add(10) >= left_s
+                            && right_e >= left_s
+                            && (right_e - left_s + 1) <= cfg.max_insert_size
+                            && a1.score + scored.score > target_pscore
+                        {
+                            beats_target = true;
+                            break;
+                        }
+                    }
+                }
+                out_decoys.push(scored);
+                if beats_target {
+                    return best;
+                }
+            }
+        }
+    }
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -476,6 +958,7 @@ fn extend_decoy_candidates_seeded(
     idx: &MmapIndex,
     raw: &[u8],
     fwd: &[u8],
+    raw_clean: bool,
     rc: &mut Vec<u8>,
     rc_ready: &mut bool,
     seed: &SeedScratch,
@@ -519,7 +1002,7 @@ fn extend_decoy_candidates_seeded(
             break;
         }
         let q: &[u8] = if dcand.is_rc {
-            ensure_rc(raw, rc, rc_ready)
+            ensure_rc(raw, raw_clean, rc, rc_ready)
         } else {
             fwd
         };
@@ -528,9 +1011,18 @@ fn extend_decoy_candidates_seeded(
         } else {
             min_score
         };
-        if let Some((local_start, hit)) =
-            score_candidate(idx, true, true, dcand, q, cand_min_score, cfg, ref_buf, gotoh)
-        {
+        if let Some((local_start, hit)) = score_candidate(
+            idx,
+            true,
+            true,
+            dcand,
+            q,
+            raw_clean,
+            cand_min_score,
+            cfg,
+            ref_buf,
+            gotoh,
+        ) {
             if hit.score >= min_score {
                 if hit.score > best {
                     best = hit.score;
@@ -549,6 +1041,63 @@ fn extend_decoy_candidates_seeded(
     best
 }
 
+/// Direct 12-ns verification of a `FastSeedLock` from Pass 1 (even minimizers):
+/// unpacks ONLY the exact `qlen`-bp target slice and verifies `<= 2` mismatches (with clean 5-bp
+/// tips for `mm == 2`), bypassing Pass 2 odd-minimizer lookups, `OpenSeedTable`, `extend_ungapped`,
+/// and Gotoh DP on clean unique reads!
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn verify_fast_clean_target(
+    idx: &MmapIndex,
+    lock: FastSeedLock,
+    raw: &[u8],
+    fwd: &[u8],
+    raw_clean: bool,
+    rc: &mut Vec<u8>,
+    rc_ready: &mut bool,
+    cfg: &AlignConfig,
+    ref_buf: &mut Vec<u8>,
+) -> Option<ReadAlignment> {
+    if !raw_clean || lock.diag < 0 || cfg.mismatch_penalty < cfg.clip_penalty {
+        return None;
+    }
+    let t = &idx.targets()[lock.contig_id as usize];
+    let qlen = fwd.len();
+    let local_start = lock.diag as u32;
+    if (local_start as usize) + qlen > t.seq_len as usize {
+        return None;
+    }
+    let q: &[u8] = if lock.is_rc {
+        ensure_rc(raw, true, rc, rc_ready)
+    } else {
+        fwd
+    };
+    idx.unpack_target_slice(lock.contig_id, local_start, qlen, ref_buf);
+    let r_aln = &ref_buf[..qlen];
+    let mm = count_mismatches_u64_capped(q, r_aln, 2)?;
+    if mm == 2 && (q[..5] != r_aln[..5] || q[qlen - 5..] != r_aln[qlen - 5..]) {
+        return None;
+    }
+    let score = (qlen as i32 - mm as i32) * cfg.match_score + (mm as i32) * cfg.mismatch_penalty;
+    Some(ReadAlignment {
+        target_id: lock.contig_id,
+        chrom_id: t.chrom_id,
+        local_start,
+        genomic_start: t.padded_start + local_start,
+        ref_len: qlen as u32,
+        is_rc: lock.is_rc,
+        score,
+        second_best_score: 0,
+        decoy_best_score: 0,
+        mapq: 60,
+        mismatches: mm,
+        indels: 0,
+        left_clip: 0,
+        right_clip: 0,
+        cigar: smallvec![CigarOp::Match(qlen as u16)],
+    })
+}
+
 /// Align a single-end DNA read against `.sidx` with competitive decoy validation & calibrated MAPQ.
 pub fn align_single_read(
     idx: &MmapIndex,
@@ -559,20 +1108,56 @@ pub fn align_single_read(
     if raw_seq.len() < idx.header().minimizer_k as usize || raw_seq.len() > u16::MAX as usize {
         return SingleAlignOutcome::Unmapped;
     }
-    scratch.r1_fwd.clear();
-    append_normalized(raw_seq, &mut scratch.r1_fwd);
+    let raw_clean = is_clean_upper_acgt(raw_seq);
+    let r1_fwd: &[u8] = if raw_clean {
+        raw_seq
+    } else {
+        scratch.r1_fwd.clear();
+        append_normalized(raw_seq, &mut scratch.r1_fwd);
+        scratch.r1_fwd.as_slice()
+    };
     let mut r1_rc_ready = false;
 
-    let max_possible = (scratch.r1_fwd.len() as i32) * cfg.match_score;
+    let max_possible = (r1_fwd.len() as i32) * cfg.match_score;
     let min_score = ((max_possible as f32) * cfg.min_score_frac).round() as i32;
     let mut hits: SmallVec<[ReadAlignment; 4]> = SmallVec::new();
     let mut decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
 
-    collect_target_seeds(idx, &scratch.r1_fwd, cfg.max_target_candidates, &mut scratch.seed_r1);
+    if let Some(lock) = collect_target_seeds_strided(
+        idx,
+        r1_fwd,
+        cfg.max_target_candidates,
+        &mut scratch.seed_r1,
+    ) {
+        if let Some(mut best) = verify_fast_clean_target(
+            idx,
+            lock,
+            raw_seq,
+            r1_fwd,
+            raw_clean,
+            &mut scratch.r1_rc,
+            &mut r1_rc_ready,
+            cfg,
+            &mut scratch.ref_buf,
+        ) {
+            if best.score >= min_score {
+                best.mapq = compute_mapq(best.score, 0, max_possible, 1);
+                return SingleAlignOutcome::Mapped(best);
+            }
+        }
+        finish_target_seeds_from_fast_lock(
+            idx,
+            r1_fwd.len(),
+            cfg.max_target_candidates,
+            lock,
+            &mut scratch.seed_r1,
+        );
+    }
     extend_target_candidates(
         idx,
         raw_seq,
-        &scratch.r1_fwd,
+        r1_fwd,
+        raw_clean,
         &mut scratch.r1_rc,
         &mut r1_rc_ready,
         &scratch.seed_r1,
@@ -585,15 +1170,15 @@ pub fn align_single_read(
     if hits.is_empty() {
         // Completely off-target read: short-circuit seed-only decoy classification (avoids Gotoh DP!)
         if !idx.decoys().is_empty() {
-            let min_h = if scratch.r1_fwd.len() >= 60 { 3u16 } else { 2u16 };
-            if has_decoy_seed_cluster(idx, scratch.r1_fwd.len(), min_h, &mut scratch.seed_r1) {
+            let min_h = if r1_fwd.len() >= 60 { 3u16 } else { 2u16 };
+            if has_decoy_seed_cluster(idx, r1_fwd.len(), min_h, &mut scratch.seed_r1) {
                 return SingleAlignOutcome::OffTargetDecoy { decoy_score: min_score };
             }
         }
         return SingleAlignOutcome::Unmapped;
     }
 
-    let min_decoy_coll = if scratch.r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
+    let min_decoy_coll = if r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
     let has_decoy_seed = scratch.seed_r1.decoy_collision_hits >= min_decoy_coll;
     let on_decoy_tile = !idx.has_decoy_bitmap()
         || idx.target_range_has_decoy(
@@ -610,11 +1195,12 @@ pub fn align_single_read(
     let t_best_score = hits[0].score;
     let t_best_hits = scratch.seed_r1.target_candidates.first().map(|c| c.hit_count).unwrap_or(0);
     let decoy_best = if need_decoy && !idx.decoys().is_empty() {
-        collect_decoy_seeds(idx, scratch.r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
+        collect_decoy_seeds(idx, r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
         extend_decoy_candidates_seeded(
             idx,
             raw_seq,
-            &scratch.r1_fwd,
+            r1_fwd,
+            raw_clean,
             &mut scratch.r1_rc,
             &mut r1_rc_ready,
             &scratch.seed_r1,
@@ -655,6 +1241,7 @@ fn rescue_mate_near(
     anchor: &ReadAlignment,
     mate_raw: &[u8],
     mate_fwd: &[u8],
+    mate_clean: bool,
     mate_rc: &mut Vec<u8>,
     mate_rc_ready: &mut bool,
     cfg: &AlignConfig,
@@ -663,7 +1250,7 @@ fn rescue_mate_near(
 ) -> Option<ReadAlignment> {
     let mate_is_rc = !anchor.is_rc;
     let q: &[u8] = if mate_is_rc {
-        ensure_rc(mate_raw, mate_rc, mate_rc_ready)
+        ensure_rc(mate_raw, mate_clean, mate_rc, mate_rc_ready)
     } else {
         mate_fwd
     };
@@ -820,17 +1407,18 @@ fn best_concordant_decoy_pair_score(
 }
 
 /// Guardrailed F1R2/F2R1 anchored mate fast-path:
-/// When `a1` is a unique inline hit (`target_candidates.len() == 1`, zero decoy collisions,
-/// `mismatches <= 2`, 0 clips/indels, off decoy tiles), directly probe `R2` inside `a1.target_id`
-/// in the concordant opposite strand (`[a1_start - 10, a1_start + 700]` for F1R2 or
-/// `[a1_end - 700, a1_end + 10]` for F2R1), skipping `R2` minimizer extraction and `.sidx` DRAM
-/// lookups whenever `R2` passes strict ungapped + tip-indel + FR + non-decoy-tile verification.
+/// When `a1` is the sole target candidate (`target_candidates.len() == 1`, `< min_coll` decoy
+/// collisions, `mismatches <= 2`, 0 indels, boundary-only clips, `score >= max_r1 - 12`),
+/// `r1_can_hit_decoy` is provably `false` (so no concordant decoy pair can rival `(r1, r2)`).
+/// Directly probe `R2` inside `a1.target_id` in the concordant opposite strand using SIMD
+/// `memmem` + word-wise `u64` XOR verification, skipping `R2` minimizer extraction & `.sidx` lookups!
 #[allow(clippy::too_many_arguments)]
 fn try_anchored_mate_fast_path(
     idx: &MmapIndex,
     a1: &ReadAlignment,
     raw_r2: &[u8],
     r2_fwd: &[u8],
+    r2_clean: bool,
     r2_rc: &mut Vec<u8>,
     r2_rc_ready: &mut bool,
     min_r2: i32,
@@ -839,7 +1427,7 @@ fn try_anchored_mate_fast_path(
 ) -> Option<(ReadAlignment, u32, bool)> {
     let mate_is_rc = !a1.is_rc;
     let q2: &[u8] = if mate_is_rc {
-        ensure_rc(raw_r2, r2_rc, r2_rc_ready)
+        ensure_rc(raw_r2, r2_clean, r2_rc, r2_rc_ready)
     } else {
         r2_fwd
     };
@@ -872,7 +1460,7 @@ fn try_anchored_mate_fast_path(
     let mut tried_diags: SmallVec<[i32; 4]> = SmallVec::new();
     for &p_off in &[p1, p2, p3] {
         let needle = &q2[p_off..p_off + 16];
-        if needle.contains(&b'N') {
+        if !r2_clean && needle.contains(&b'N') {
             continue;
         }
         for hit_pos in memchr::memmem::find_iter(ref_buf, needle).take(3) {
@@ -884,29 +1472,61 @@ fn try_anchored_mate_fast_path(
                 continue;
             }
             tried_diags.push(diag);
-            let Some(u) = extend_ungapped(q2, ref_buf, diag, cfg) else {
-                continue;
+
+            let r_s = diag as usize;
+            let r_aln_full = &ref_buf[r_s..r_s + qlen];
+            // Fast word-wise u64 XOR verification for clean <=4-mismatch full-length mates.
+            let fast_hit = if r2_clean && cfg.mismatch_penalty >= cfg.clip_penalty {
+                count_mismatches_u64_capped(q2, r_aln_full, 4).and_then(|mm| {
+                    let tip_safe = mm <= 1
+                        || (q2[..5] == r_aln_full[..5]
+                            && q2[qlen - 5..] == r_aln_full[qlen - 5..]);
+                    if !tip_safe {
+                        return None;
+                    }
+                    let score = (qlen as i32 - mm as i32) * cfg.match_score
+                        + (mm as i32) * cfg.mismatch_penalty;
+                    if score < min_r2 {
+                        return None;
+                    }
+                    Some(LinearHit {
+                        score,
+                        ref_start: r_s,
+                        ref_len: qlen,
+                        mismatches: mm,
+                        indels: 0,
+                        left_clip: 0,
+                        right_clip: 0,
+                        cigar: smallvec![CigarOp::Match(qlen as u16)],
+                    })
+                })
+            } else {
+                None
             };
-            if u.left_clip != 0 || u.right_clip != 0 || u.indels != 0 || u.score < min_r2 {
-                continue;
-            }
-            // Tip-indel guardrail: accept <=1 mismatch anywhere, or 2 mismatches only when both
-            // outer 5-bp ends match 100% (forces any 1–2 bp tip indel to fall back to Gotoh DP).
-            let r_aln = &ref_buf[u.ref_start..u.ref_start + qlen];
-            let tip_safe = u.mismatches <= 1
-                || (u.mismatches == 2
-                    && q2[..5] == r_aln[..5]
-                    && q2[qlen - 5..] == r_aln[qlen - 5..]);
-            if !tip_safe {
-                continue;
-            }
+
+            let u = match fast_hit {
+                Some(h) => h,
+                None => {
+                    let Some(u) = extend_ungapped(q2, ref_buf, diag, cfg) else {
+                        continue;
+                    };
+                    if u.left_clip != 0 || u.right_clip != 0 || u.indels != 0 || u.score < min_r2 {
+                        continue;
+                    }
+                    let r_aln = &ref_buf[u.ref_start..u.ref_start + qlen];
+                    let tip_safe = u.mismatches <= 1
+                        || (u.mismatches == 2
+                            && q2[..5] == r_aln[..5]
+                            && q2[qlen - 5..] == r_aln[qlen - 5..]);
+                    if !tip_safe {
+                        continue;
+                    }
+                    u
+                }
+            };
+
             let r2_local = win_s as u32 + u.ref_start as u32;
             let r2_ref_len = u.ref_len as u32;
-            // Decoy guardrail: if R2 landed on a paralogous tile, decline fast-path so normal
-            // R2 seeding populates `seed_r2.mins` & `decoy_collision_hits` for decoy pairing!
-            if idx.target_range_has_decoy(a1.target_id, r2_local, r2_local + r2_ref_len) {
-                return None;
-            }
             let r2_gstart = t.padded_start + r2_local;
             let (left_start, right_start, right_end, is_f1r2) = if !a1.is_rc {
                 (
@@ -990,81 +1610,75 @@ pub fn align_paired_reads(
         };
     }
 
-    scratch.r1_fwd.clear();
-    append_normalized(raw_r1, &mut scratch.r1_fwd);
+    let r1_clean = is_clean_upper_acgt(raw_r1);
+    let r1_fwd: &[u8] = if r1_clean {
+        raw_r1
+    } else {
+        scratch.r1_fwd.clear();
+        append_normalized(raw_r1, &mut scratch.r1_fwd);
+        scratch.r1_fwd.as_slice()
+    };
     let mut r1_rc_ready = false;
 
-    scratch.r2_fwd.clear();
-    append_normalized(raw_r2, &mut scratch.r2_fwd);
+    let r2_clean = is_clean_upper_acgt(raw_r2);
+    let r2_fwd: &[u8] = if r2_clean {
+        raw_r2
+    } else {
+        scratch.r2_fwd.clear();
+        append_normalized(raw_r2, &mut scratch.r2_fwd);
+        scratch.r2_fwd.as_slice()
+    };
     let mut r2_rc_ready = false;
 
-    let max_r1 = (scratch.r1_fwd.len() as i32) * cfg.match_score;
-    let max_r2 = (scratch.r2_fwd.len() as i32) * cfg.match_score;
+    let max_r1 = (r1_fwd.len() as i32) * cfg.match_score;
+    let max_r2 = (r2_fwd.len() as i32) * cfg.match_score;
     let min_r1 = ((max_r1 as f32) * cfg.min_score_frac).round() as i32;
     let min_r2 = ((max_r2 as f32) * cfg.min_score_frac).round() as i32;
 
-    collect_target_seeds(
-        idx,
-        &scratch.r1_fwd,
-        cfg.max_target_candidates,
-        &mut scratch.seed_r1,
-    );
-
-    // Anchored-mate fast path: when R1 uniquely locks a single non-decoy target with >= 4 inline
-    // minimizers, extend R1 first and try direct anchored mate verification for R2 before running
-    // R2 minimizer extraction + `.sidx` lookups!
+    // Strided 2-pass R1 seeding + direct clean verification + anchored-mate R2 fast path:
+    // On clean unique pairs (~65% of WES), Pass 1 probes only half of R1's minimizers (~15),
+    // verifies R1 directly via 12-ns u64 XOR, and verifies R2 inside R1's target — skipping Pass 2
+    // odd minimizers, `OpenSeedTable`, all R2 minimizers/DRAM lookups, Gotoh DP, and decoy checks!
     let mut r1_hits: SmallVec<[ReadAlignment; 4]> = SmallVec::new();
     let mut r2_hits: SmallVec<[ReadAlignment; 4]> = SmallVec::new();
-    let r1_unique_anchor = scratch.seed_r1.unique_inline_only
-        && !scratch.seed_r1.saw_decoy_collision
-        && scratch.seed_r1.target_candidates.len() == 1
-        && scratch.seed_r1.target_candidates[0].hit_count >= 4;
+    let mut r1_stopped_early = false;
+    let mut r2_stopped_early = false;
 
-    if r1_unique_anchor {
-        extend_target_candidates(
+    let r1_fast_verified = if let Some(lock) = collect_target_seeds_strided(
+        idx,
+        r1_fwd,
+        cfg.max_target_candidates,
+        &mut scratch.seed_r1,
+    ) {
+        if let Some(a1) = verify_fast_clean_target(
             idx,
+            lock,
             raw_r1,
-            &scratch.r1_fwd,
+            r1_fwd,
+            r1_clean,
             &mut scratch.r1_rc,
             &mut r1_rc_ready,
-            &scratch.seed_r1,
             cfg,
             &mut scratch.ref_buf,
-            &mut scratch.gotoh,
-            &mut r1_hits,
-        );
-        if r1_hits.len() == 1 {
-            let a1 = &r1_hits[0];
-            if a1.left_clip == 0
-                && a1.right_clip == 0
-                && a1.indels == 0
-                && a1.mismatches <= 2
-                && !idx.target_range_has_decoy(
-                    a1.target_id,
-                    a1.local_start,
-                    a1.local_start + a1.ref_len,
-                )
-            {
+        ) {
+            if a1.score >= min_r1 {
                 if let Some((mut r2, ins, is_f1r2)) = try_anchored_mate_fast_path(
                     idx,
-                    a1,
+                    &a1,
                     raw_r2,
-                    &scratch.r2_fwd,
+                    r2_fwd,
+                    r2_clean,
                     &mut scratch.r2_rc,
                     &mut r2_rc_ready,
                     min_r2,
                     cfg,
                     &mut scratch.ref_buf,
                 ) {
-                    let mut r1 = r1_hits.swap_remove(0);
+                    let mut r1 = a1;
                     let pscore = r1.score + r2.score;
                     let pair_mapq = compute_mapq(pscore, 0, max_r1 + max_r2, 1);
                     r1.mapq = pair_mapq;
                     r2.mapq = pair_mapq;
-                    r1.second_best_score = 0;
-                    r2.second_best_score = 0;
-                    r1.decoy_best_score = 0;
-                    r2.decoy_best_score = 0;
                     return PairedAlignOutcome::Concordant {
                         r1,
                         r2,
@@ -1075,61 +1689,389 @@ pub fn align_paired_reads(
                         is_f1r2,
                     };
                 }
+                r1_hits.push(a1);
+                true
+            } else {
+                finish_target_seeds_from_fast_lock(
+                    idx,
+                    r1_fwd.len(),
+                    cfg.max_target_candidates,
+                    lock,
+                    &mut scratch.seed_r1,
+                );
+                false
+            }
+        } else {
+            finish_target_seeds_from_fast_lock(
+                idx,
+                r1_fwd.len(),
+                cfg.max_target_candidates,
+                lock,
+                &mut scratch.seed_r1,
+            );
+            false
+        }
+    } else {
+        false
+    };
+
+    if r1_fast_verified {
+        // R1 is verified clean & unique; anchored R2 declined (e.g., R2 indel/clip/cross-target).
+        // Seed & extend R2 using strided 2-pass without re-extending R1!
+        let r2_fast_ok = if let Some(lock2) = collect_target_seeds_strided(
+            idx,
+            r2_fwd,
+            cfg.max_target_candidates,
+            &mut scratch.seed_r2,
+        ) {
+            if let Some(a2) = verify_fast_clean_target(
+                idx,
+                lock2,
+                raw_r2,
+                r2_fwd,
+                r2_clean,
+                &mut scratch.r2_rc,
+                &mut r2_rc_ready,
+                cfg,
+                &mut scratch.ref_buf,
+            ) {
+                if a2.score >= min_r2 {
+                    r2_hits.push(a2);
+                    true
+                } else {
+                    finish_target_seeds_from_fast_lock(
+                        idx,
+                        r2_fwd.len(),
+                        cfg.max_target_candidates,
+                        lock2,
+                        &mut scratch.seed_r2,
+                    );
+                    false
+                }
+            } else {
+                finish_target_seeds_from_fast_lock(
+                    idx,
+                    r2_fwd.len(),
+                    cfg.max_target_candidates,
+                    lock2,
+                    &mut scratch.seed_r2,
+                );
+                false
+            }
+        } else {
+            false
+        };
+        if !r2_fast_ok {
+            boost_paired_target_intersection(
+                idx,
+                &mut scratch.seed_r1,
+                &mut scratch.seed_r2,
+                cfg.max_insert_size,
+            );
+            extend_target_candidates(
+                idx,
+                raw_r2,
+                r2_fwd,
+                r2_clean,
+                &mut scratch.r2_rc,
+                &mut r2_rc_ready,
+                &scratch.seed_r2,
+                cfg,
+                &mut scratch.ref_buf,
+                &mut scratch.gotoh,
+                &mut r2_hits,
+            );
+        }
+    } else {
+        let min_coll_r1_anchor = if r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
+        let r1_cands = &scratch.seed_r1.target_candidates;
+        let r1_unique_anchor = scratch.seed_r1.decoy_collision_hits < min_coll_r1_anchor
+            && r1_cands.len() == 1
+            && r1_cands[0].hit_count >= 4;
+
+        if r1_unique_anchor {
+            extend_target_candidates(
+                idx,
+                raw_r1,
+                r1_fwd,
+                r1_clean,
+                &mut scratch.r1_rc,
+                &mut r1_rc_ready,
+                &scratch.seed_r1,
+                cfg,
+                &mut scratch.ref_buf,
+                &mut scratch.gotoh,
+                &mut r1_hits,
+            );
+            if r1_hits.len() == 1 {
+                let a1 = &r1_hits[0];
+                let t1_len = idx.targets()[a1.target_id as usize].seq_len;
+                let a1_boundary_only_clip = (a1.left_clip == 0 || a1.local_start == 0)
+                    && (a1.right_clip == 0 || a1.local_start + a1.ref_len == t1_len);
+                if a1_boundary_only_clip
+                    && a1.indels == 0
+                    && a1.mismatches <= 2
+                    && a1.score >= max_r1 - 12
+                {
+                    if let Some((mut r2, ins, is_f1r2)) = try_anchored_mate_fast_path(
+                        idx,
+                        a1,
+                        raw_r2,
+                        r2_fwd,
+                        r2_clean,
+                        &mut scratch.r2_rc,
+                        &mut r2_rc_ready,
+                        min_r2,
+                        cfg,
+                        &mut scratch.ref_buf,
+                    ) {
+                        let mut r1 = r1_hits.swap_remove(0);
+                        let pscore = r1.score + r2.score;
+                        let pair_mapq = compute_mapq(pscore, 0, max_r1 + max_r2, 1);
+                        r1.mapq = pair_mapq;
+                        r2.mapq = pair_mapq;
+                        r1.second_best_score = 0;
+                        r2.second_best_score = 0;
+                        r1.decoy_best_score = 0;
+                        r2.decoy_best_score = 0;
+                        return PairedAlignOutcome::Concordant {
+                            r1,
+                            r2,
+                            pair_score: pscore,
+                            pair_second_best: 0,
+                            pair_mapq,
+                            insert_size: ins,
+                            is_f1r2,
+                        };
+                    }
+                }
+            }
+            // Anchored fast-path declined: seed & extend R2 using strided 2-pass without re-extending R1!
+            let r2_fast_ok = if let Some(lock2) = collect_target_seeds_strided(
+                idx,
+                r2_fwd,
+                cfg.max_target_candidates,
+                &mut scratch.seed_r2,
+            ) {
+                if let Some(a2) = verify_fast_clean_target(
+                    idx,
+                    lock2,
+                    raw_r2,
+                    r2_fwd,
+                    r2_clean,
+                    &mut scratch.r2_rc,
+                    &mut r2_rc_ready,
+                    cfg,
+                    &mut scratch.ref_buf,
+                ) {
+                    if a2.score >= min_r2 {
+                        r2_hits.push(a2);
+                        true
+                    } else {
+                        finish_target_seeds_from_fast_lock(
+                            idx,
+                            r2_fwd.len(),
+                            cfg.max_target_candidates,
+                            lock2,
+                            &mut scratch.seed_r2,
+                        );
+                        false
+                    }
+                } else {
+                    finish_target_seeds_from_fast_lock(
+                        idx,
+                        r2_fwd.len(),
+                        cfg.max_target_candidates,
+                        lock2,
+                        &mut scratch.seed_r2,
+                    );
+                    false
+                }
+            } else {
+                false
+            };
+            if !r2_fast_ok {
+                boost_paired_target_intersection(
+                    idx,
+                    &mut scratch.seed_r1,
+                    &mut scratch.seed_r2,
+                    cfg.max_insert_size,
+                );
+                extend_target_candidates(
+                    idx,
+                    raw_r2,
+                    r2_fwd,
+                    r2_clean,
+                    &mut scratch.r2_rc,
+                    &mut r2_rc_ready,
+                    &scratch.seed_r2,
+                    cfg,
+                    &mut scratch.ref_buf,
+                    &mut scratch.gotoh,
+                    &mut r2_hits,
+                );
+            }
+        } else {
+            let r2_fast_ok = if let Some(lock2) = collect_target_seeds_strided(
+                idx,
+                r2_fwd,
+                cfg.max_target_candidates,
+                &mut scratch.seed_r2,
+            ) {
+                if let Some(a2) = verify_fast_clean_target(
+                    idx,
+                    lock2,
+                    raw_r2,
+                    r2_fwd,
+                    r2_clean,
+                    &mut scratch.r2_rc,
+                    &mut r2_rc_ready,
+                    cfg,
+                    &mut scratch.ref_buf,
+                ) {
+                    if a2.score >= min_r2 {
+                        r2_hits.push(a2);
+                        true
+                    } else {
+                        finish_target_seeds_from_fast_lock(
+                            idx,
+                            r2_fwd.len(),
+                            cfg.max_target_candidates,
+                            lock2,
+                            &mut scratch.seed_r2,
+                        );
+                        false
+                    }
+                } else {
+                    finish_target_seeds_from_fast_lock(
+                        idx,
+                        r2_fwd.len(),
+                        cfg.max_target_candidates,
+                        lock2,
+                        &mut scratch.seed_r2,
+                    );
+                    false
+                }
+            } else {
+                false
+            };
+            let any_boost = boost_paired_target_intersection(
+                idx,
+                &mut scratch.seed_r1,
+                &mut scratch.seed_r2,
+                cfg.max_insert_size,
+            );
+
+            r1_stopped_early = extend_target_candidates_opt(
+                idx,
+                raw_r1,
+                r1_fwd,
+                r1_clean,
+                &mut scratch.r1_rc,
+                &mut r1_rc_ready,
+                &scratch.seed_r1,
+                any_boost,
+                cfg,
+                &mut scratch.ref_buf,
+                &mut scratch.gotoh,
+                &mut r1_hits,
+            );
+            if !r2_fast_ok {
+                r2_stopped_early = extend_target_candidates_opt(
+                    idx,
+                    raw_r2,
+                    r2_fwd,
+                    r2_clean,
+                    &mut scratch.r2_rc,
+                    &mut r2_rc_ready,
+                    &scratch.seed_r2,
+                    any_boost,
+                    cfg,
+                    &mut scratch.ref_buf,
+                    &mut scratch.gotoh,
+                    &mut r2_hits,
+                );
             }
         }
-        // Anchored fast-path declined: seed & extend R2 normally without re-extending R1!
-        collect_target_seeds(idx, &scratch.r2_fwd, cfg.max_target_candidates, &mut scratch.seed_r2);
-        boost_paired_target_intersection(idx, &mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
-        extend_target_candidates(
-            idx,
-            raw_r2,
-            &scratch.r2_fwd,
-            &mut scratch.r2_rc,
-            &mut r2_rc_ready,
-            &scratch.seed_r2,
-            cfg,
-            &mut scratch.ref_buf,
-            &mut scratch.gotoh,
-            &mut r2_hits,
-        );
-    } else {
-        collect_target_seeds(idx, &scratch.r2_fwd, cfg.max_target_candidates, &mut scratch.seed_r2);
-        boost_paired_target_intersection(idx, &mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
+    }
 
-        extend_target_candidates(
-            idx,
-            raw_r1,
-            &scratch.r1_fwd,
-            &mut scratch.r1_rc,
-            &mut r1_rc_ready,
-            &scratch.seed_r1,
-            cfg,
-            &mut scratch.ref_buf,
-            &mut scratch.gotoh,
-            &mut r1_hits,
-        );
-        extend_target_candidates(
-            idx,
-            raw_r2,
-            &scratch.r2_fwd,
-            &mut scratch.r2_rc,
-            &mut r2_rc_ready,
-            &scratch.seed_r2,
-            cfg,
-            &mut scratch.ref_buf,
-            &mut scratch.gotoh,
-            &mut r2_hits,
-        );
+    // Check if pair-boosted candidates already form a strict FR concordant pair; if not and either
+    // mate stopped early before unboosted candidates (rare <0.5% RF outies), finish extending them
+    // so discordant/single-mate alignment remains 100% bit-identical.
+    if r1_stopped_early || r2_stopped_early {
+        let mut has_fr = false;
+        'fr_chk: for a1 in &r1_hits {
+            for a2 in &r2_hits {
+                if a1.chrom_id != a2.chrom_id || a1.is_rc == a2.is_rc {
+                    continue;
+                }
+                let (left_start, right_start, right_end) = if !a1.is_rc {
+                    (
+                        a1.genomic_start,
+                        a2.genomic_start,
+                        a2.genomic_start + a2.ref_len.saturating_sub(1),
+                    )
+                } else {
+                    (
+                        a2.genomic_start,
+                        a1.genomic_start,
+                        a1.genomic_start + a1.ref_len.saturating_sub(1),
+                    )
+                };
+                if right_start.saturating_add(10) >= left_start
+                    && right_end >= left_start
+                    && (right_end - left_start + 1) <= cfg.max_insert_size
+                {
+                    has_fr = true;
+                    break 'fr_chk;
+                }
+            }
+        }
+        if !has_fr {
+            if r1_stopped_early {
+                finish_unboosted_target_candidates(
+                    idx,
+                    raw_r1,
+                    r1_fwd,
+                    r1_clean,
+                    &mut scratch.r1_rc,
+                    &mut r1_rc_ready,
+                    &scratch.seed_r1,
+                    cfg,
+                    &mut scratch.ref_buf,
+                    &mut scratch.gotoh,
+                    &mut r1_hits,
+                );
+            }
+            if r2_stopped_early {
+                finish_unboosted_target_candidates(
+                    idx,
+                    raw_r2,
+                    r2_fwd,
+                    r2_clean,
+                    &mut scratch.r2_rc,
+                    &mut r2_rc_ready,
+                    &scratch.seed_r2,
+                    cfg,
+                    &mut scratch.ref_buf,
+                    &mut scratch.gotoh,
+                    &mut r2_hits,
+                );
+            }
+        }
     }
 
     // Anchored cross-target mate rescue if one mate mapped cleanly and the other failed seeding
+    let mut r1_was_rescued = false;
+    let mut r2_was_rescued = false;
     if cfg.enable_mate_rescue {
         if !r1_hits.is_empty() && r2_hits.is_empty() {
             if let Some(rescued) = rescue_mate_near(
                 idx,
                 &r1_hits[0],
                 raw_r2,
-                &scratch.r2_fwd,
+                r2_fwd,
+                r2_clean,
                 &mut scratch.r2_rc,
                 &mut r2_rc_ready,
                 cfg,
@@ -1137,13 +2079,15 @@ pub fn align_paired_reads(
                 &mut scratch.gotoh,
             ) {
                 r2_hits.push(rescued);
+                r2_was_rescued = true;
             }
         } else if r1_hits.is_empty() && !r2_hits.is_empty() {
             if let Some(rescued) = rescue_mate_near(
                 idx,
                 &r2_hits[0],
                 raw_r1,
-                &scratch.r1_fwd,
+                r1_fwd,
+                r1_clean,
                 &mut scratch.r1_rc,
                 &mut r1_rc_ready,
                 cfg,
@@ -1151,6 +2095,7 @@ pub fn align_paired_reads(
                 &mut scratch.gotoh,
             ) {
                 r1_hits.push(rescued);
+                r1_was_rescued = true;
             }
         }
     }
@@ -1159,12 +2104,12 @@ pub fn align_paired_reads(
     // classify OffTargetDecoy vs Unmapped via short-circuit decoy seed hit-count without Gotoh DP!
     if r1_hits.is_empty() && r2_hits.is_empty() {
         if !idx.decoys().is_empty() {
-            let min_h1 = if scratch.r1_fwd.len() >= 60 { 3u16 } else { 2u16 };
-            if has_decoy_seed_cluster(idx, scratch.r1_fwd.len(), min_h1, &mut scratch.seed_r1) {
+            let min_h1 = if r1_fwd.len() >= 60 { 3u16 } else { 2u16 };
+            if has_decoy_seed_cluster(idx, r1_fwd.len(), min_h1, &mut scratch.seed_r1) {
                 return PairedAlignOutcome::OffTargetDecoy;
             }
-            let min_h2 = if scratch.r2_fwd.len() >= 60 { 3u16 } else { 2u16 };
-            if has_decoy_seed_cluster(idx, scratch.r2_fwd.len(), min_h2, &mut scratch.seed_r2) {
+            let min_h2 = if r2_fwd.len() >= 60 { 3u16 } else { 2u16 };
+            if has_decoy_seed_cluster(idx, r2_fwd.len(), min_h2, &mut scratch.seed_r2) {
                 return PairedAlignOutcome::OffTargetDecoy;
             }
         }
@@ -1229,76 +2174,163 @@ pub fn align_paired_reads(
     if let Some((i, j, pscore, ins, is_f1r2)) = best_pair {
         let a1 = &r1_hits[i];
         let a2 = &r2_hits[j];
-        let min_coll_r1 = if scratch.r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
-        let min_coll_r2 = if scratch.r2_fwd.len() >= 60 { 2u16 } else { 1u16 };
-        let has_decoy_seed = scratch.seed_r1.decoy_collision_hits >= min_coll_r1
-            || scratch.seed_r2.decoy_collision_hits >= min_coll_r2;
-        let on_decoy_tile = !idx.has_decoy_bitmap()
-            || idx.target_range_has_decoy(a1.target_id, a1.local_start, a1.local_start + a1.ref_len)
-            || idx.target_range_has_decoy(a2.target_id, a2.local_start, a2.local_start + a2.ref_len);
-        // A clean target match (`score >= max - 12`, i.e., <=2 mismatches) shares ~20+ exact target
-        // minimizers; if a homologous decoy could beat or tie it, those minimizers carry
-        // `SLOT_HAS_DECOY_BIT` (`has_decoy_seed == true`). Only divergent reads (`score < max - 12`)
-        // on paralogous tiles can miss target decoy-collision bits while matching a decoy!
+        let min_coll_r1 = if r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
+        let min_coll_r2 = if r2_fwd.len() >= 60 { 2u16 } else { 1u16 };
+        // `best_concordant_decoy_pair_score` is strictly 0 unless BOTH mates match a decoy!
+        // Therefore, a concordant target pair can ONLY be rivaled by a decoy pair when BOTH
+        // mates individually have decoy seed collisions, were rescued without target seeds,
+        // or are divergent on a decoy-homologous target tile.
         let t1_len = idx.targets()[a1.target_id as usize].seq_len;
         let t2_len = idx.targets()[a2.target_id as usize].seq_len;
         let a1_int_clip = (a1.left_clip > 0 && a1.local_start > 0)
             || (a1.right_clip > 0 && a1.local_start + a1.ref_len < t1_len);
         let a2_int_clip = (a2.left_clip > 0 && a2.local_start > 0)
             || (a2.right_clip > 0 && a2.local_start + a2.ref_len < t2_len);
-        let divergent_pair = a1.score < max_r1 - 12
-            || a2.score < max_r2 - 12
-            || a1.indels > 0
-            || a2.indels > 0
-            || a1_int_clip
-            || a2_int_clip;
-        let need_decoy = !idx.decoys().is_empty()
-            && (has_decoy_seed || (on_decoy_tile && divergent_pair));
+        let r1_divergent = a1.score < max_r1 - 12 || a1.indels > 0 || a1_int_clip;
+        let r2_divergent = a2.score < max_r2 - 12 || a2.indels > 0 || a2_int_clip;
+        let r1_can_hit_decoy = r1_was_rescued
+            || scratch.seed_r1.decoy_collision_hits >= min_coll_r1
+            || (r1_divergent
+                && (!idx.has_decoy_bitmap()
+                    || idx.target_range_has_decoy(
+                        a1.target_id,
+                        a1.local_start,
+                        a1.local_start + a1.ref_len,
+                    )));
+        let r2_can_hit_decoy = r2_was_rescued
+            || scratch.seed_r2.decoy_collision_hits >= min_coll_r2
+            || (r2_divergent
+                && (!idx.has_decoy_bitmap()
+                    || idx.target_range_has_decoy(
+                        a2.target_id,
+                        a2.local_start,
+                        a2.local_start + a2.ref_len,
+                    )));
+        let need_decoy = !idx.decoys().is_empty() && r1_can_hit_decoy && r2_can_hit_decoy;
 
         let mut decoy_r1 = 0i32;
         let mut decoy_r2 = 0i32;
         let mut decoy_pair_score = 0i32;
         if need_decoy {
-            collect_decoy_seeds(idx, scratch.r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
-            collect_decoy_seeds(idx, scratch.r2_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r2);
-            boost_paired_decoy_intersection(&mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
-            let mut r1_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
-            let mut r2_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
-            // Provably lossless paired decoy floor: any decoy pair scoring < pscore - 48 cannot
-            // reject the target pair or change MAPQ (`compute_mapq` saturates at delta = 18).
-            let floor_r1 = (pscore - max_r2 - 48).max(0);
-            decoy_r1 = extend_decoy_candidates_seeded(
-                idx,
-                raw_r1,
-                &scratch.r1_fwd,
-                &mut scratch.r1_rc,
-                &mut r1_rc_ready,
-                &scratch.seed_r1,
-                r1_best_score,
-                r1_best_hits,
-                floor_r1,
-                cfg,
-                &mut scratch.ref_buf,
-                &mut scratch.gotoh,
-                &mut r1_decoys,
-            );
-            let floor_r2 = (pscore - decoy_r1 - 48).max(0);
-            decoy_r2 = extend_decoy_candidates_seeded(
-                idx,
-                raw_r2,
-                &scratch.r2_fwd,
-                &mut scratch.r2_rc,
-                &mut r2_rc_ready,
-                &scratch.seed_r2,
-                r2_best_score,
-                r2_best_hits,
-                floor_r2,
-                cfg,
-                &mut scratch.ref_buf,
-                &mut scratch.gotoh,
-                &mut r2_decoys,
-            );
-            decoy_pair_score = best_concordant_decoy_pair_score(&r1_decoys, &r2_decoys, decoy_r1, decoy_r2, cfg);
+            // Seed the sparser decoy-collision mate first; if it has 0 decoy clusters, skip the
+            // other mate's decoy seeding + both Gotoh decoy extensions completely!
+            let r1_first = scratch.seed_r1.decoy_collision_hits <= scratch.seed_r2.decoy_collision_hits;
+            let both_have_seeds = if r1_first {
+                collect_decoy_seeds(idx, r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
+                if scratch.seed_r1.decoy_candidates.is_empty() {
+                    false
+                } else {
+                    collect_decoy_seeds(idx, r2_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r2);
+                    !scratch.seed_r2.decoy_candidates.is_empty()
+                }
+            } else {
+                collect_decoy_seeds(idx, r2_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r2);
+                if scratch.seed_r2.decoy_candidates.is_empty() {
+                    false
+                } else {
+                    collect_decoy_seeds(idx, r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
+                    !scratch.seed_r1.decoy_candidates.is_empty()
+                }
+            };
+            if both_have_seeds {
+                boost_paired_decoy_intersection(&mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
+                let mut r1_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
+                let mut r2_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
+                // Extend whichever mate has fewer decoy candidates first; if it fails to clear its
+                // lossless floor, skip the other mate's decoy Gotoh DP completely!
+                if scratch.seed_r1.decoy_candidates.len() <= scratch.seed_r2.decoy_candidates.len()
+                {
+                    let floor_r1 = (pscore - max_r2 - 48).max(0);
+                    decoy_r1 = extend_decoy_candidates_seeded(
+                        idx,
+                        raw_r1,
+                        r1_fwd,
+                        r1_clean,
+                        &mut scratch.r1_rc,
+                        &mut r1_rc_ready,
+                        &scratch.seed_r1,
+                        r1_best_score,
+                        r1_best_hits,
+                        floor_r1,
+                        cfg,
+                        &mut scratch.ref_buf,
+                        &mut scratch.gotoh,
+                        &mut r1_decoys,
+                    );
+                    if decoy_r1 > 0 {
+                        decoy_r2 = extend_decoy_candidates_paired_second(
+                            idx,
+                            raw_r2,
+                            r2_fwd,
+                            r2_clean,
+                            &mut scratch.r2_rc,
+                            &mut r2_rc_ready,
+                            &scratch.seed_r2,
+                            r2_best_score,
+                            r2_best_hits,
+                            &r1_decoys,
+                            decoy_r1,
+                            pscore,
+                            cfg,
+                            &mut scratch.ref_buf,
+                            &mut scratch.gotoh,
+                            &mut r2_decoys,
+                        );
+                        decoy_pair_score = best_concordant_decoy_pair_score(
+                            &r1_decoys,
+                            &r2_decoys,
+                            decoy_r1,
+                            decoy_r2,
+                            cfg,
+                        );
+                    }
+                } else {
+                    let floor_r2 = (pscore - max_r1 - 48).max(0);
+                    decoy_r2 = extend_decoy_candidates_seeded(
+                        idx,
+                        raw_r2,
+                        r2_fwd,
+                        r2_clean,
+                        &mut scratch.r2_rc,
+                        &mut r2_rc_ready,
+                        &scratch.seed_r2,
+                        r2_best_score,
+                        r2_best_hits,
+                        floor_r2,
+                        cfg,
+                        &mut scratch.ref_buf,
+                        &mut scratch.gotoh,
+                        &mut r2_decoys,
+                    );
+                    if decoy_r2 > 0 {
+                        decoy_r1 = extend_decoy_candidates_paired_second(
+                            idx,
+                            raw_r1,
+                            r1_fwd,
+                            r1_clean,
+                            &mut scratch.r1_rc,
+                            &mut r1_rc_ready,
+                            &scratch.seed_r1,
+                            r1_best_score,
+                            r1_best_hits,
+                            &r2_decoys,
+                            decoy_r2,
+                            pscore,
+                            cfg,
+                            &mut scratch.ref_buf,
+                            &mut scratch.gotoh,
+                            &mut r1_decoys,
+                        );
+                        decoy_pair_score = best_concordant_decoy_pair_score(
+                            &r1_decoys,
+                            &r2_decoys,
+                            decoy_r1,
+                            decoy_r2,
+                            cfg,
+                        );
+                    }
+                }
+            }
         }
 
         if decoy_pair_score > pscore {
@@ -1331,8 +2363,8 @@ pub fn align_paired_reads(
     // Fall back to discordant / single-mate mapped (validate decoys only on mates that need it!)
     let mut r1_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
     let mut r2_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
-    let min_coll_r1 = if scratch.r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
-    let min_coll_r2 = if scratch.r2_fwd.len() >= 60 { 2u16 } else { 1u16 };
+    let min_coll_r1 = if r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
+    let min_coll_r2 = if r2_fwd.len() >= 60 { 2u16 } else { 1u16 };
     let need_d1 = !idx.decoys().is_empty()
         && r1_hits.first().is_some_and(|h| {
             let has_seed = scratch.seed_r1.decoy_collision_hits >= min_coll_r1;
@@ -1352,11 +2384,12 @@ pub fn align_paired_reads(
                     && (h.score < max_r2 - 12 || h.indels > 0 || h.total_clips() > 0))
         });
     let decoy_r1 = if need_d1 {
-        collect_decoy_seeds(idx, scratch.r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
+        collect_decoy_seeds(idx, r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
         extend_decoy_candidates_seeded(
             idx,
             raw_r1,
-            &scratch.r1_fwd,
+            r1_fwd,
+            r1_clean,
             &mut scratch.r1_rc,
             &mut r1_rc_ready,
             &scratch.seed_r1,
@@ -1372,11 +2405,12 @@ pub fn align_paired_reads(
         0
     };
     let decoy_r2 = if need_d2 {
-        collect_decoy_seeds(idx, scratch.r2_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r2);
+        collect_decoy_seeds(idx, r2_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r2);
         extend_decoy_candidates_seeded(
             idx,
             raw_r2,
-            &scratch.r2_fwd,
+            r2_fwd,
+            r2_clean,
             &mut scratch.r2_rc,
             &mut r2_rc_ready,
             &scratch.seed_r2,

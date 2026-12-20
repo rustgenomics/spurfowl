@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -26,9 +26,9 @@ smallvec = "1.13"
 thiserror = "2.0"
 
 # Shared genomics-rs workspace crates
-genomics-core = "0.2.1"
-genomics-qc = "0.2.1"
-genomics-anno = "0.2.1"
+genomics-core = "0.3.1"
+genomics-qc = "0.3.1"
+genomics-anno = "0.3.1"
 
 # Dev dependencies
 tempfile = "3.14"
