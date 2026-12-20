@@ -9,7 +9,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome (WES) and targeted DNA panel FASTQs.**
 
-`spurfowl` (`v0.4.3`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.3.1`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 16`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.5 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
+`spurfowl` (`v0.4.4`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.3.3`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 16`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.5 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
 
 <br clear="right" />
 

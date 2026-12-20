@@ -2,6 +2,14 @@
 
 All notable changes to Spurfowl are documented in this file.
 
+## [0.4.4] - 2026-12-20
+
+### Changed
+- **Synced `genomics-core`, `genomics-qc`, and `genomics-anno` from `0.3.1` to `0.3.3`:**
+  - Two-stage aneuploidy-safe `Contam_Alpha` Beta-Binomial MLE eliminating `>25%` contamination saturation/dip on aneuploid and high-mixture samples.
+  - Near-50/50 2-line mixture rescue with `top_matches` deduplication.
+  - Trace-regime (`<3%`) minor-line Bonferroni specificity gate preventing false mixture calls on pure lines.
+
 ## [0.4.3] - 2026-12-20
 
 ### Performance
