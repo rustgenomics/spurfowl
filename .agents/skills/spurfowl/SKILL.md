@@ -7,23 +7,24 @@ description: >-
   paired tumor-normal genomic profiling directly from whole-exome sequencing
   (WES) and targeted DNA panel FASTQs with Spurfowl (`spurfowl index`,
   `spurfowl inspect-index`, `spurfowl build-db`, `spurfowl inspect-db`,
-  `spurfowl profile`, `spurfowl compare`, `spurfowl qc`, `spurfowl cohort-qc`): calling SNVs,
-  MNVs, 1–60+ bp indels, and ITDs with local haplotype realignment and GENCODE
-  ORF/HGVS/NMD annotation, computing allele-specific CNV, acquired LOH,
-  purity/ploidy, TMB, MSI, reference-free contamination estimation, and chrX/chrY DNA sex QC,
-  authenticating DepMap/CCLE cell lines and screening unmapped reads for
-  Mycoplasma, viruses, and 17 PerturbAtlas vector cassettes out of the box, or
-  running 4-way cross-assay cohort sample-swap kinship across spurfowl, loris,
-  langur, and drongo.
+  `spurfowl profile`, `spurfowl compare`, `spurfowl qc`, `spurfowl cohort-qc`,
+  `spurfowl build-msi-pon`): calling SNVs, MNVs, 1–60+ bp indels, and ITDs with
+  local haplotype realignment and GENCODE ORF/HGVS/NMD annotation, computing
+  allele-specific CNV/WGD/LOH, purity/ploidy, TMB, PoN-guided or PoN-free
+  Dirichlet-Multinomial MSI, reference-free contamination estimation, and
+  chrX/chrY DNA sex QC, authenticating DepMap/CCLE cell lines and screening
+  unmapped reads for Mycoplasma, viruses, and 17 PerturbAtlas vector cassettes
+  out of the box, or running 4-way cross-assay cohort sample-swap kinship across
+  spurfowl, loris, langur, and drongo.
 ---
 
 # Spurfowl WES & Targeted DNA Panel Workflow
 
-Spurfowl (`v0.3.5`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.6`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
+Spurfowl (`v0.5.0`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`, `build-msi-pon`). Powered by `genomics-rs` (`0.4.5`) and the shared `.gann v1` database format (including optional `SECTION_MSI_PON`), it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.5 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 16`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap (`8,000` SNPs × `1,069` lines) + `35`-taxon microbial/viral/cross-species + 17-vector forensic QC by default.
 
 ## Scope & Tool Selection
 
-- **Use Spurfowl for:** Bulk short-read Illumina/DNBSEQ WES and targeted hybrid-capture or amplicon DNA panels — germline variant calling (`profile --mode germline`), tumor-only profiling (`profile --mode somatic`), paired tumor-normal somatic profiling (`compare`, from FASTQs or `.sprof` checkpoints), allele-specific CNV/LOH/purity/ploidy, MSI, TMB, built-in DepMap cell-line authentication + microbial/vector screening, and multi-assay cohort kinship (`cohort-qc`).
+- **Use Spurfowl for:** Bulk short-read Illumina/DNBSEQ WES and targeted hybrid-capture or amplicon DNA panels — germline variant calling (`profile --mode germline`), tumor-only profiling (`profile --mode somatic`), paired tumor-normal somatic profiling (`compare`, from FASTQs or `.sprof` v5 checkpoints), allele-specific CNV/WGD/LOH/purity/ploidy (with empirical MoM `baf_rho`, Diploid-Null LRT, `n / (n + 10)` SNP-count shrinkage, and C¹ smoothstep `psi` ramp), MSIsensor-pro PoN-guided (`build-msi-pon` / `--msi-pon` / `.gann` `SECTION_MSI_PON`) and PoN-free Dirichlet-Multinomial MSI, TMB, built-in DepMap cell-line authentication + microbial/vector screening, and multi-assay cohort kinship (`cohort-qc`).
 - **Use companion suite tools for other assays:**
   - Bulk RNA-seq splicing, 3'-UTR APA, and DGE → **`langur`**.
   - Bulk RNA-seq expressed SNVs/indels/ITDs, fusions, WASP ASE/ASTS, and RNA CNVs → **`loris`**.
@@ -61,7 +62,7 @@ Key `index` flags: `--fasta` (plain or `.fa.gz`), `--bed` or `--gtf`, `-o/--out`
 
 ## 2. Build & Inspect an Optional `.gann` v1 Companion DB (`build-db`, `inspect-db`)
 
-An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`8,000` SNPs × `1,069` cell lines) and microbial/vector screen (35-taxon microbial/viral/cross-species panel + 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, or custom cell-line/microbial panels.
+An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`8,000` SNPs × `1,069` cell lines via `genomics-qc 0.4.5`) and microbial/vector screen (35-taxon microbial/viral/cross-species panel + 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD SNV/indel germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, embedded `SECTION_MSI_PON` baselines (`--msi-pon`), or custom cell-line/microbial panels.
 
 ```bash
 spurfowl build-db -t 8 \
@@ -73,6 +74,7 @@ spurfowl build-db -t 8 \
   --clinvar clinvar.vcf.gz \
   --hotspots cancer_hotspots.tsv \
   --pon panel_of_normals.vcf.gz \
+  --msi-pon grch38_wes_normals.msipon.tsv.gz \
   --fp-snps fp_snps.tsv \
   --cell-lines-meta Model.csv \
   --cellosaurus-synonyms cellosaurus.tsv \
@@ -81,11 +83,11 @@ spurfowl build-db -t 8 \
   --microbial-stride-shift 3 \
   -o grch38_wes.gann
 
-# Verify DB format, track counts, CRC32 integrity, and REF-base compatibility against .sidx
+# Verify DB format, track counts (including `MSI PoN Loci:`), CRC32 integrity, and REF compatibility
 spurfowl inspect-db -d grch38_wes.gann -x grch38_wes.sidx --verify-crc
 ```
 
-- `-d/--db` and `inspect-db` accept canonical `.gann v1` as well as legacy `.sann`/`.lann` files.
+- `-d/--db` and `inspect-db` accept canonical `.gann v1` as well as legacy `.sann`/`.lann` files, and `inspect-db` reports `MSI PoN Loci:` when `SECTION_MSI_PON` is embedded.
 - `--fasta` is required when `--microbial-manifest` is supplied (used to subtract human k-mers).
 - Optional masking flags: `--masked-regions <bed>` (0-based half-open) and `--no-builtin-masks` (disables built-in GRCh38 MHC/HLA/Ig/TCR masks).
 
@@ -93,7 +95,7 @@ spurfowl inspect-db -d grch38_wes.gann -x grch38_wes.sidx --verify-crc
 
 ## 3. Single-Sample Profiling (`profile`)
 
-Runs single-pass alignment, automatic Wave-0 adapter/poly-G/dovetail trimming (opt out via `--no-adapter-trim`), deterministic PCR/optical duplicate collapsing (opt out via `--no-dedup`), active-region local `k=31/21` de Bruijn assembly + Pair-HMM realignment, variant/CNV/MSI/TMB/sex/contamination calling, and built-in DepMap + *Mycoplasma*/viral/17-vector QC.
+Runs single-pass alignment, automatic Wave-0 adapter/poly-G/dovetail trimming (opt out via `--no-adapter-trim`), deterministic PCR/optical duplicate collapsing (opt out via `--no-dedup`), active-region local `k=31/21` de Bruijn assembly + diploid `(h1, h2)` Pair-HMM realignment, allele-specific CNV/WGD/LOH calling (empirical MoM `baf_rho`, Diploid-Null LRT, `n / (n + 10)` SNP-count shrinkage, C¹ smoothstep `psi` ramp), PoN-guided or PoN-free 7-bin overdispersed Dirichlet-Multinomial MSI, TMB, DNA sex, 3-way BIC LOH-safe contamination, and built-in DepMap + *Mycoplasma*/viral/17-vector QC.
 
 ```bash
 # Germline WES with built-in zero-setup forensic QC (no -d required) + GENCODE HGVS/NMD
@@ -105,12 +107,13 @@ spurfowl profile -t 8 \
   --sample-name SAMPLE01 \
   -o results/SAMPLE01
 
-# Full annotation (-d .gann), UMI-aware dedup, CNV PoN, and reusable .sprof v2 checkpoint
+# Full annotation (-d .gann), kit-matched --msi-pon override, CNV PoN, UMI dedup, and .sprof v5 checkpoint
 spurfowl profile -t 8 \
   -x grch38_wes.sidx \
   -d grch38_wes.gann \
   --gtf gencode.v50.basic.annotation.gtf \
   --cnv-pon results/cohort.cohort_cnv_pon.tsv \
+  --msi-pon refs/kit_normals.msipon.tsv.gz \
   --mode somatic \
   --umi-mode auto \
   --keep-singletons \
@@ -119,14 +122,40 @@ spurfowl profile -t 8 \
   -o results/TUMOR01
 
 # Zero-temp-disk stdin streaming from sracha or samtools fastq
-sracha fastq -t 8 SRR14724472.sra --split interleaved -Z | \
+sracha fastq -t 8 SRR14724472.sra --split interleaved --qual-defline '+' -Z | \
   spurfowl profile -t 8 -x grch38_wes.sidx -1 - --interleaved -o results/SRR14724472
 ```
 
 Key `profile` flags:
-- **Inputs & checkpointing:** `-x/--index`, `-1/--r1` (plain, `.gz`, comma-separated lanes, or `-`), `-2/--r2`, `--interleaved`, `-o/--out`, `--sample-name`, `--gtf`, `--cnv-pon`, `--emit-profile <path.sprof>`, `--keep-singletons` (recommended when saving a normal `.sprof` for later `compare`).
+- **Inputs & checkpointing:** `-x/--index`, `-1/--r1` (plain, `.gz`, comma-separated lanes, or `-`), `-2/--r2`, `--interleaved`, `-o/--out`, `--sample-name`, `--gtf`, `--cnv-pon`, `--msi-pon <kit.msipon.tsv[.gz]>` (overrides embedded `.gann` `SECTION_MSI_PON` when `n_normals >= 5`; otherwise falls back to `.gann`, then to the 7-bin overdispersed Dirichlet-Multinomial + germline-offset/unimodal-hom guard fallback), `--emit-profile <path.sprof>` (`.sprof` v5 preserving built-in FP counts, arena telemetry, and full MSI histograms; v2–v4 backward-compatible), `--keep-singletons` (recommended when saving a normal `.sprof` for later `compare`).
 - **QC & DB control:** `-d/--db <.gann|.lann|.sann>` (full DB override), `--no-qc` (disable built-in DepMap/microbial QC when `-d` is omitted), `--force-db` (override `>1%` REF spot-check mismatch).
-- **Filtering & tuning:** `--mode germline|somatic` (default `germline`), `--umi-mode none|colon|underscore|tag|auto`, `--min-bq` (`20`), `--min-mapq` (`38` germline / `35` somatic), `--min-dp` (`5` / `10`), `--min-alt` (`2` / `3`), `--min-vaf` (`0.05`), `--max-arena-mb` (`192`).
+- **Filtering & tuning:** `--mode germline|somatic` (default `germline`), `--umi-mode none|colon|underscore|tag|auto`, `--min-bq` (`20`), `--min-mapq` (`38` germline / `35` somatic), `--min-dp` (`5` / `10`), `--min-alt` (`2` / `3`), `--min-vaf` (`0.03` somatic; germline floors at `0.15`), `--max-arena-mb` (`1024`).
+
+---
+
+## 3b. Build a Normal MSI Panel-of-Normals (`build-msi-pon`)
+
+Builds a per-locus empirical normal MSI PoN (`.msipon.tsv.gz`, SAMv1 BGZF) directly from normal `.sprof` checkpoints (`build-msi-pon` resolves manifest-relative paths against `manifest.parent()` and canonicalizes/deduplicates inputs automatically):
+
+```bash
+# Build from normal .sprof files or a tab-separated manifest (`sample\tpath` or 1 path per line)
+spurfowl build-msi-pon -t 8 \
+  -x grch38_wes.sidx \
+  --inputs normals/*.sprof \
+  --min-dp 20 \
+  --min-normals 10 \
+  -o refs/kit_normals.msipon.tsv.gz
+
+# Or stream >= 100 bp PE 1000 Genomes Phase 3 PCR+ WES normals across all 5 superpopulations
+# (zero-disk sracha --split interleaved -Z | spurfowl profile --interleaved -1 - -> build-msi-pon):
+./scripts/build_1000g_msi_pon.sh \
+  --index grch38_wes.sidx \
+  --manifest 1000g_wes_pcr_normals.tsv \
+  --out refs/grch38_1000g_wes_pcr \
+  --min-dp 20 --min-normals 10 --threads 8
+```
+
+Key `build-msi-pon` flags: `-x/--index`, `--inputs <SPROF>...`, `--manifest <TSV>`, `--min-dp` (`20`), `--min-normals` (`10`), `-o/--out` (writes `<out>` if ending in `.tsv.gz`, otherwise `<out>.msipon.tsv.gz`), `-t/--threads`. See `scripts/1000g_wes_normals_guide.md` for verified 1000G Phase 3 population Exome BioProjects (`EUR`/`AFR`/`EAS`/`SAS`/`AMR`).
 
 ---
 
@@ -144,7 +173,7 @@ spurfowl compare -t 8 \
   --normal-name HCC1395BL --normal-r1 N_R1.fastq.gz --normal-r2 N_R2.fastq.gz \
   -o results/HCC1395_somatic
 
-# Rapid re-analysis from saved .sprof v2 checkpoints
+# Rapid re-analysis from saved .sprof v5 checkpoints
 spurfowl compare -t 8 \
   -x grch38_wes.sidx \
   -d grch38_wes.gann \
@@ -154,7 +183,7 @@ spurfowl compare -t 8 \
   -o results/HCC1395_somatic
 ```
 
-Key `compare` flags: `-x/--index`, `-d/--db`, `--gtf`, `--tumor-name`/`--normal-name`, `--tumor-r1`/`--tumor-r2`/`--tumor-interleaved` or `--tumor-profile`, `--normal-r1`/`--normal-r2`/`--normal-interleaved` or `--normal-profile`, `-o/--out`, `--umi-mode`, `--no-dedup`, `--no-adapter-trim`, `--no-qc`, `--force-db`, `--max-arena-mb`, `--min-bq` (`20`), `--min-mapq` (`35`), `--min-dp` (`10`), `--min-alt` (`3`), `--min-vaf` (`0.05`).
+Key `compare` flags: `-x/--index`, `-d/--db`, `--gtf`, `--tumor-name`/`--normal-name`, `--tumor-r1`/`--tumor-r2`/`--tumor-interleaved` or `--tumor-profile`, `--normal-r1`/`--normal-r2`/`--normal-interleaved` or `--normal-profile`, `-o/--out`, `--umi-mode`, `--no-dedup`, `--no-adapter-trim`, `--no-qc`, `--force-db`, `--max-arena-mb` (`1024`), `--min-bq` (`20`), `--min-mapq` (`35`), `--min-dp` (`10`), `--min-alt` (`3`), `--min-vaf` (`0.03`).
 
 ---
 
@@ -218,8 +247,9 @@ spurfowl cohort-qc -t 8 \
 | `profile` | `<out>.fp_sites.tsv.gz` | SAMv1 BGZF cross-assay kinship table (`Chrom`, `Pos`, `GT`, `VAF`, `DP`) with bare canonical chrom names (`1`..`22`, `X`, `Y`). |
 | `profile` | `<out>.fingerprint.tsv` | DepMap/CCLE cell-line authentication, top matches, 2-line mixture deconvolution, and reference-free contamination `Contam_Alpha`. |
 | `profile` | `<out>.microbial.tsv` | Unmapped-read screening across *Mycoplasma*, oncogenic/lab viruses, 17 PerturbAtlas vector cassettes, and optional `.gann` PDX/mouse taxa. |
-| `profile` | `<out>.cnv.{tsv.gz,segments.tsv,focal.tsv}` | Per-target log2 depth/BAF, 7-state Beta-Binomial HMM segments, and gene-level `Focal_Amp` / `Focal_HomDel` calls. |
-| `profile` | `<out>.msi.tsv` & `<out>.tmb.tsv` | Per-locus microsatellite stutter table (`Chrom`, `Pos`, `Motif`, `Ref_BP`, `Spanning_Reads`, `NonRef_Frac`, `P_Value`, `Unstable`) and unpadded-core callable-base TMB summary (`NA` in germline mode). |
+| `profile` | `<out>.cnv.{tsv.gz,segments.tsv,focal.tsv}` | Per-target log2 depth/BAF, 9-state Beta-Binomial HMM segments (incl. WGD `3:1`/`3:0`, empirical MoM `baf_rho`, Diploid-Null LRT, `n / (n + 10)` SNP-count shrinkage, C¹ smoothstep `psi` ramp), and gene-level `Focal_Amp` / `Focal_HomDel` calls. |
+| `profile` | `<out>.msi.tsv` & `<out>.tmb.tsv` | Per-locus microsatellite table (`Chrom`, `Pos`, `Motif`, `Ref_BP`, `Spanning_Reads`, `NonRef_Frac`, `P_Value`, `Unstable`; PoN-guided via `--msi-pon` / `.gann` `SECTION_MSI_PON` or PoN-free 7-bin DM fallback) and unpadded-core callable-base TMB summary (`NA` in germline mode). |
+| `build-msi-pon` | `<out>.msipon.tsv.gz` | SAMv1 BGZF per-locus empirical normal MSI PoN (`Chrom`, `Start`, `End`, `Motif_Len`, `Ref_Repeats`, `N_Normals`, `P_Ref/Del1/Del2/Del3Plus` mean & SD, `P_Del3Plus_P95`, `Germline_Poly_Rate`). |
 | `compare` | `<out>.somatic.*` | `.somatic.vcf.gz`, `.somatic.variants.tsv.gz` (`Somatic_Class`, `TLOD`, `NLOD`, `Tumor_*`, `Normal_*`, HGVS/NMD), `.somatic.cnv.{tsv.gz,segments.tsv,focal.tsv}`, `.somatic.loh.tsv`, `.somatic.msi.tsv`, `.somatic.tmb.tsv`, `.somatic.qc.tsv`. |
 | `qc` | `<out>.{qc.tsv,fp_sites.tsv.gz,fingerprint.tsv,microbial.tsv}` | Alignment-free zero-index forensic QC outputs matching the unified 2-line `.qc.tsv` and SAMv1 BGZF `.fp_sites.tsv.gz` schemas for direct `cohort-qc` ingestion. |
 | `cohort-qc` | `<out>.cohort_{qc,kinship,swaps,cnv_pon}.tsv` | Merged cohort QC table, all-pairs genotype concordance/kinship matrix, flagged unexpected swaps/matches, and (in `-x` + `-s` mode) target-depth CNV PoN matrix. |
@@ -231,6 +261,7 @@ spurfowl cohort-qc -t 8 \
 1. **Chromosome naming consistency:** FASTA, capture BED, and `--gtf` must use matching chromosome naming (e.g., all `chr1` or all `1`). Run `spurfowl inspect-db -d db.gann -x index.sidx --verify-crc` before large runs to catch reference mismatches early (`--force-db` overrides the 1% REF spot-check gate only when intentional).
 2. **Tumor-only TMB requires gnomAD in `-d <.gann>`:** In `--mode germline` or in `--mode somatic` without a gnomAD-populated `.gann` DB, `spurfowl` intentionally reports `TMB = NA` rather than inflating TMB with unsubtracted germline SNPs.
 3. **Focal CNV calls require a baseline:** Calling `Focal_Amp` or `Focal_HomDel` requires either a matched normal (`compare`, `>= 10×` mean gene depth) or `--cnv-pon <cohort_cnv_pon.tsv>` from matched-kit normals to prevent capture-efficiency dropouts from looking like deletions.
-4. **Checkpoint `compare --normal-profile` trade-off:** Reusing a normal `.sprof` is fast but has no raw normal reads, so matched-normal Pair-HMM tumor-haplotype re-scoring is skipped (`Normal_Probe_Verified = false`). Use raw normal FASTQs when maximum somatic indel precision matters; if saving normal `.sprof` files for `compare`, always pass `--keep-singletons`.
-5. **Ultra-deep WES (`>150×`) arena ceiling:** Check `Arena_Dropped_Reads` (`.qc.tsv`) or `Tumor_Arena_Dropped` / `Normal_Arena_Dropped` (`.somatic.qc.tsv`). If non-zero on deep exomes or amplicon panels, increase `--max-arena-mb` (default `192`).
-6. **Determinism & BGZF checks:** Changing `-t` produces bit-identical `.variants.vcf.gz` and `.fp_sites.tsv.gz` outputs. Verify compressed outputs with `gzip -t` (or `tabix -p vcf <out>.variants.vcf.gz`) before deleting temporary FASTQs.
+4. **Tumor-only MSI PoN matching:** Prefer a kit-matched PCR+ normal PoN (`--msi-pon <kit.msipon.tsv.gz>`, or embedded in `.gann` via `build-db --msi-pon`) built from `>= 100 bp` PE normals spanning multiple ancestries so polymorphic loci (`Germline_Poly_Rate >= 5%`) are masked automatically; standalone entries with `N_Normals < 5` fall back automatically to `.gann`, then to the PoN-free 7-bin Dirichlet-Multinomial LRT.
+5. **Checkpoint `compare --normal-profile` trade-off:** Reusing a normal `.sprof` v5 checkpoint is fast but has no raw normal reads, so matched-normal Pair-HMM tumor-haplotype re-scoring is skipped (`Normal_Probe_Verified = false`). Use raw normal FASTQs when maximum somatic indel precision matters; if saving normal `.sprof` files for `compare`, always pass `--keep-singletons`.
+6. **Ultra-deep WES (`>150×`) arena ceiling:** Check `Arena_Dropped_Reads` (`.qc.tsv`) or `Tumor_Arena_Dropped` / `Normal_Arena_Dropped` (`.somatic.qc.tsv`). If non-zero on ultra-deep exomes or amplicon panels, increase `--max-arena-mb` (default `1024`).
+7. **Determinism & BGZF checks:** Changing `-t` produces bit-identical `.variants.vcf.gz`, `.msi.tsv`, and `.fp_sites.tsv.gz` outputs. Verify compressed outputs with `gzip -t` (or `tabix -p vcf <out>.variants.vcf.gz`) before deleting temporary FASTQs.
