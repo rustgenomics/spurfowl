@@ -2,6 +2,26 @@
 
 All notable changes to Spurfowl are documented in this file.
 
+## [0.4.6] - 2026-12-21
+
+### Fixed
+- **Allele-Specific CNV, WGD, Low-Purity & Sex-Chromosome Calling (`cnv.rs`):**
+  - Winsorized linear-scale autosomal `log2R` centering, expanded `(3,0)`/`(3,3)` grid & `(3,1)`/`(3,0)` HMM states, and noise-invariant additive WGD fit margin (`best_non_wgd_fit - fit_loss >= 0.0025`) with smooth low-purity HomDel prior (`0.15 * homdel_w * (1 - alpha)^4`), recovering `4n` WGD and near-triploid (`3.3n`) tumors without flipping diploid/subclonal-diploid or `15–25%` HomDel tumors to tetraploid.
+  - Method-of-moments empirical BAF overdispersion `rho` (floored at `0.015`) estimated from matched-normal / balanced autosomal het SNPs + Diploid-Null LRT gating and unconditional multi-seed Pass-1 (`0.65`, `0.22`) + widened tumor-only het window (`0.08..=0.92`): `0/400` false CNVs across overdispersed normals (`rho = 0.010–0.060`) while recovering `15–20%` low-purity tumors and sub-chromosomal arms masked by focal amplifications.
+  - Unified raw `y_dp / auto_dp` sex-chromosome handling without double-shifting PoN/paired baselines, plus non-PAR `chrX` het-SNP separation in `TO-Raw` mode restoring male complete/partial LOY (`chrX Neutral`, `chrY` loss) alongside Female XO / Turner `HemDel(1:0)`.
+- **Contamination, MSI, TMB & DNA Sex QC (`biomarkers.rs`, `compare.rs`):**
+  - Paired contamination anchored strictly on matched-normal confirmed homozygous sites (`estimate_contamination_with_normal`), and tumor-only 3-way BIC Stage 2 (Pure Contamination vs Pure LOH with HWE `raw_pi <= 0.52` & `p_loh ∈ [0.02, 0.25]` vs Joint Contamination+LOH with `p_loh > alpha`), eliminating `40–80%` cnLOH contamination FPs (up to `96%` purity) while accurately recovering `2–8%` real contamination in high-LOH tumors.
+  - Extended tumor-only clonal homopolymer MSI from `10..=22` to `10..=35 bp` (BAT-25/BAT-26) with `>= 5 bp` deep-contraction sensitivity down to `40%` tumor purity, tract-scaled `20/28 bp` stutter envelopes (`0/6 MSS` at `300×` heavy stutter), and reference-depletion gating keeping germline `-2/-3/-4 bp` hets `MSS`.
+  - TMB numerator now enforces both dense `profile.depth_at >= min_tumor_dp` and matched `normal_dp >= min_normal_dp`; DNA sex QC closes the `chrY ∈ [0.10, 0.15)` dead zone as `XY_Partial_LOY`.
+- **Variant Calling, Pair-HMM & `.sprof` Checkpoints (`variants.rs`, `compare.rs`, `active_region.rs`, `sprof.rs`):**
+  - Passed `non_this_cnt` (`dp - alt_cnt`) instead of `ref_cnt` into multiallelic somatic `QUAL`/`PL`, paired Fisher's exact test, and `estimate_local_ref_strand`.
+  - Gated `large_indel_orient_artifact` on `concordant_pairs > 0` with strand-bias fallback for single-end libraries; guarded germline `0/1 -> 1/1` indel override with `vaf >= 0.75`; suppressed unconfirmed dirty pileup SNVs inside Pair-HMM deletion spans while exempting high-confidence (`vaf >= 0.20, mean_bq >= 25`) SNVs near passing indels from `CLIP_ARTIFACT`.
+  - Widened Pair-HMM insertion band cap to `200 bp` so `48–140 bp` homozygous ITDs genotype `1/1 (VAF = 1.0)`.
+  - Bumped `.sprof` checkpoint format to v5 (with v2–v4 backward-compatible reader) to preserve sparse `builtin_fp_counts`, `arena_evicted_tiles`, and `arena_dropped_reads`.
+
+### Changed
+- **Synced `genomics-core`, `genomics-qc`, and `genomics-anno` from `0.4.0` to `0.4.4`.**
+
 ## [0.4.5] - 2026-12-20
 
 ### Changed

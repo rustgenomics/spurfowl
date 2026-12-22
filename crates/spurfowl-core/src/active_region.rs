@@ -1919,15 +1919,25 @@ fn score_candidate_haps_window(
     only_edits: Option<&FxHashSet<AtomicEditKey>>,
     hmm_scratch: &mut PairHmmScratch,
 ) -> (Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>) {
-    // Dynamic tight Pair-HMM band sizing: ±16 bp for short indels (<=6 bp), widening up to ±44 bp
-    // (width 89 <= MAX_STACK_W=95) so 100% of Pair-HMM calls stay in the stack NEON `f32` fast-path!
+    // Dynamic tight Pair-HMM band sizing: ±16 bp for short indels (<=6 bp), ±24..44 bp for
+    // medium indels (7..23 bp, staying in the stack NEON `f32` fast-path), and widening by the
+    // insertion/indel length (`max_cand_delta + 16`, up to ±200 bp, via the exact `f64` fallback)
+    // for long insertions/ITDs (>=24 bp) so homozygous 48–180 bp ITD reads never fall outside the
+    // alignment band and get miscounted as REF!
     let max_cand_delta = candidate_haps
         .iter()
         .map(|h| h.len().abs_diff(ref_hap.len()))
         .max()
         .unwrap_or(0);
+    let max_ins_delta = candidate_haps
+        .iter()
+        .map(|h| h.len().saturating_sub(ref_hap.len()))
+        .max()
+        .unwrap_or(0);
     let band = if max_cand_delta <= 6 {
         16usize
+    } else if max_ins_delta >= 24 {
+        (max_cand_delta + 16).min(200)
     } else {
         (24usize.max(max_cand_delta + 12)).min(44)
     };

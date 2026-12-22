@@ -8,8 +8,9 @@
 
 use crate::active_region::pack_normal_indel_hint_key;
 use crate::biomarkers::{
-    compute_capture_qc, compute_msi, compute_tmb, estimate_contamination, infer_dna_sex,
-    CaptureQcReport, ContaminationReport, DnaSexQcReport, MsiReport, TmbReport,
+    compute_capture_qc, compute_msi, compute_tmb, estimate_contamination,
+    estimate_contamination_with_normal, infer_dna_sex, CaptureQcReport, ContaminationReport,
+    DnaSexQcReport, MsiReport, TmbReport,
 };
 use crate::cnv::{call_cnv_and_purity_full, CnvPonBaseline, CnvReport, CnvSegment};
 use crate::error::Result;
@@ -293,7 +294,8 @@ pub fn run_paired_somatic(
         let ll_n_01 = (normal_dp_eff as f64) * (0.5 - eps / 3.0).ln();
         let nlod = (ll_n_00 - ll_n_01) / std::f64::consts::LN_10;
 
-        let fisher_p = fisher_exact_two_sided(vc.alt_cnt, vc.ref_cnt, normal_alt, normal_ref);
+        let tumor_non_this = vc.dp.saturating_sub(vc.alt_cnt);
+        let fisher_p = fisher_exact_two_sided(vc.alt_cnt, tumor_non_this, normal_alt, normal_ref);
 
         let is_hotspot = vc.hotspot_label != ".";
         let is_indel_like = vc.var_type == "INS" || vc.var_type == "DEL" || vc.var_type == "DELINS";
@@ -317,11 +319,16 @@ pub fn run_paired_somatic(
             && tlod >= 8.0
             && vc.vaf >= 5.0 * normal_vaf
             && fisher_p <= 0.025;
+        let is_paired_lib = tumor.qc.concordant_pairs > 0;
         let large_indel_orient_artifact = is_large_indel
             && !is_hotspot
             && vc.alt_cnt >= 5
-            && (vc.alt_f1r2.min(vc.alt_f2r1) == 0
-                || (vc.alt_f1r2 + vc.alt_f2r1).saturating_mul(2) < vc.alt_cnt);
+            && if is_paired_lib {
+                vc.alt_f1r2.min(vc.alt_f2r1) == 0
+                    || (vc.alt_f1r2 + vc.alt_f2r1).saturating_mul(2) < vc.alt_cnt
+            } else {
+                vc.alt_fwd.min(vc.alt_rev) == 0
+            };
         let low_somatic_ev = tlod < cfg.min_tlod
             || (normal_alt > 0 && !deep_stray_hint_ok && fisher_p > cfg.max_fisher_p)
             || (!is_hotspot
@@ -430,7 +437,14 @@ pub fn run_paired_somatic(
     let loh = compute_acquired_loh(idx, tumor, normal, &cnv.segments, cnv.estimated_purity);
 
     // 6. Paired TMB, MSI, and QC
-    let tmb = compute_tmb(idx, tumor, Some(normal), &pass_somatic_for_tmb, 20, 10);
+    let tmb = compute_tmb(
+        idx,
+        tumor,
+        Some(normal),
+        &pass_somatic_for_tmb,
+        cfg.variant_cfg.min_dp.max(20),
+        cfg.min_normal_dp,
+    );
     let msi = compute_msi(idx, &tumor.msi_counts, Some(&normal.msi_counts), 15);
     let tumor_qc = compute_capture_qc(idx, tumor, &pass_somatic_for_tmb);
     let normal_calls_for_qc = call_variants(
@@ -442,7 +456,7 @@ pub fn run_paired_somatic(
         &VariantCallConfig::for_mode(CallingMode::Germline),
     );
     let normal_qc = compute_capture_qc(idx, normal, &normal_calls_for_qc);
-    let tumor_contam = estimate_contamination(tumor, ann, binding);
+    let tumor_contam = estimate_contamination_with_normal(tumor, Some(normal), ann, binding);
     let normal_contam = estimate_contamination(normal, ann, binding);
     let tumor_sex = infer_dna_sex(idx, tumor, &tumor_pass_for_sex);
     let normal_sex = infer_dna_sex(idx, normal, &normal_calls_for_qc);

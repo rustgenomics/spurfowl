@@ -22,7 +22,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const SPROF_MAGIC: [u8; 8] = *b"SPURPR02";
-pub const SPROF_VERSION: u32 = 4;
+pub const SPROF_VERSION: u32 = 5;
 
 pub const SPROF_FLAG_KEPT_SINGLETONS: u32 = 1 << 0;
 pub const SPROF_FLAG_HAS_SANN: u32 = 1 << 1;
@@ -415,6 +415,26 @@ pub fn write_sprof_with_meta(
         w.write_u64(h)?;
     }
 
+    // 12. v5 additions: active-region arena telemetry & sparse builtin_fp_counts
+    w.write_u64(q.arena_evicted_tiles)?;
+    w.write_u64(q.arena_dropped_reads)?;
+    w.write_u32(profile.builtin_fp_counts.len() as u32)?;
+    let nonzero_bfp: Vec<(u32, genomics_qc::fingerprint::SiteCounts)> = profile
+        .builtin_fp_counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, sc)| sc.ref_fwd > 0 || sc.ref_rev > 0 || sc.alt_fwd > 0 || sc.alt_rev > 0)
+        .map(|(i, &sc)| (i as u32, sc))
+        .collect();
+    w.write_u32(nonzero_bfp.len() as u32)?;
+    for (si, sc) in nonzero_bfp {
+        w.write_u32(si)?;
+        w.write_u32(sc.ref_fwd)?;
+        w.write_u32(sc.ref_rev)?;
+        w.write_u32(sc.alt_fwd)?;
+        w.write_u32(sc.alt_rev)?;
+    }
+
     let gz = w.finish_with_crc()?;
     let mut bw = gz.finish()?;
     bw.flush()?;
@@ -792,6 +812,46 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
         insert_hist.push(r.read_u64()?);
     }
 
+    // 12. v5 additions: arena telemetry & sparse builtin_fp_counts (v2..v4 default cleanly)
+    let (arena_evicted_tiles, arena_dropped_reads, builtin_fp_counts) = if ver >= 5 {
+        let evicted = r.read_u64()?;
+        let dropped = r.read_u64()?;
+        let bfp_len = r.read_u32()? as usize;
+        if bfp_len > 1_000_000 {
+            return Err(SpurfowlError::InvalidDb(
+                "builtin_fp_counts length exceeds limit".into(),
+            ));
+        }
+        let bfp_nnz = r.read_u32()? as usize;
+        if bfp_nnz > bfp_len {
+            return Err(SpurfowlError::InvalidDb(
+                "builtin_fp_counts nonzero count exceeds panel length".into(),
+            ));
+        }
+        let mut bfp = vec![genomics_qc::fingerprint::SiteCounts::default(); bfp_len];
+        for _ in 0..bfp_nnz {
+            let si = r.read_u32()? as usize;
+            let ref_fwd = r.read_u32()?;
+            let ref_rev = r.read_u32()?;
+            let alt_fwd = r.read_u32()?;
+            let alt_rev = r.read_u32()?;
+            if si >= bfp_len {
+                return Err(SpurfowlError::InvalidDb(
+                    "builtin_fp_counts site index out of range".into(),
+                ));
+            }
+            bfp[si] = genomics_qc::fingerprint::SiteCounts {
+                ref_fwd,
+                ref_rev,
+                alt_fwd,
+                alt_rev,
+            };
+        }
+        (evicted, dropped, bfp)
+    } else {
+        (0u64, 0u64, Vec::new())
+    };
+
     r.verify_trailing_crc_and_eof()?;
 
     let mut microbial_accum = MicrobialAccum::new(taxon_reads.len());
@@ -814,7 +874,7 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
             active_haplotypes: Vec::new(),
             indel_hints,
             tracked_sites,
-            builtin_fp_counts: Vec::new(),
+            builtin_fp_counts,
             msi_counts,
             microbial_accum,
             qc: StreamQcStats {
@@ -831,8 +891,8 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
                 on_core_target_reads,
                 on_padded_only_reads,
                 low_mapq_reads,
-                arena_evicted_tiles: 0,
-                arena_dropped_reads: 0,
+                arena_evicted_tiles,
+                arena_dropped_reads,
                 insert_hist,
             },
         },
@@ -888,13 +948,30 @@ mod tests {
             active_haplotypes: Vec::new(),
             indel_hints: FxHashMap::default(),
             tracked_sites: FxHashMap::default(),
-            builtin_fp_counts: Vec::new(),
+            builtin_fp_counts: {
+                let mut v = vec![genomics_qc::fingerprint::SiteCounts::default(); 256];
+                v[7] = genomics_qc::fingerprint::SiteCounts {
+                    ref_fwd: 14,
+                    ref_rev: 16,
+                    alt_fwd: 0,
+                    alt_rev: 0,
+                };
+                v[199] = genomics_qc::fingerprint::SiteCounts {
+                    ref_fwd: 12,
+                    ref_rev: 11,
+                    alt_fwd: 13,
+                    alt_rev: 14,
+                };
+                v
+            },
             msi_counts: vec![MsiLocusCounts::default(); idx.msi_loci().len()],
             microbial_accum: ma,
             qc: StreamQcStats {
                 total_fragments: 100,
                 adapter_trimmed_fragments: 23,
                 polyg_trimmed_fragments: 7,
+                arena_evicted_tiles: 19,
+                arena_dropped_reads: 347,
                 insert_hist: vec![0; 10],
                 ..StreamQcStats::default()
             },
@@ -904,6 +981,13 @@ mod tests {
         let (loaded, _) = read_sprof_with_meta(&gp, &idx).unwrap();
         assert_eq!(loaded.qc.adapter_trimmed_fragments, 23);
         assert_eq!(loaded.qc.polyg_trimmed_fragments, 7);
+        assert_eq!(loaded.qc.arena_evicted_tiles, 19);
+        assert_eq!(loaded.qc.arena_dropped_reads, 347);
+        assert_eq!(loaded.builtin_fp_counts.len(), 256);
+        assert_eq!(loaded.builtin_fp_counts[7].ref_fwd, 14);
+        assert_eq!(loaded.builtin_fp_counts[7].ref_rev, 16);
+        assert_eq!(loaded.builtin_fp_counts[199].alt_fwd, 13);
+        assert_eq!(loaded.builtin_fp_counts[199].alt_rev, 14);
         assert_eq!(loaded.microbial_accum.shared_reads[0], 42);
         assert_eq!(loaded.microbial_accum.shared_unique_kmers[0].len(), 2);
         assert_eq!(loaded.target_depth, prof.target_depth);

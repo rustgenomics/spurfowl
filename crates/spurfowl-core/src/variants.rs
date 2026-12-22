@@ -504,9 +504,13 @@ pub fn call_variants(
             continue;
         }
         // For diploid 1/1 vs 0/1 genotyping ONLY: when Pair-HMM confirms almost zero spanning REF
-        // fragments AND `av.alt_count >= ceil(dp_dense / 2)` (consistent with overlapping PE mates
-        // on a homozygous alt locus), use Pair-HMM fragment counts to eliminate PE-overlap HOM->HET bias!
-        let gt_non_this = if av.ref_count_local <= 2 && tot_av_pos.saturating_mul(2) >= dp_dense {
+        // fragments AND full-pileup VAF is genuinely homozygous (`vaf >= 0.75` and
+        // `tot_av_pos >= 75%` of `dp_dense`), use Pair-HMM fragment counts to eliminate
+        // PE-overlap HOM->HET bias without mis-genotyping late-triggered het indels as 1/1!
+        let gt_non_this = if av.ref_count_local <= 2
+            && vaf >= 0.75
+            && tot_av_pos.saturating_mul(4) >= dp_dense.saturating_mul(3)
+        {
             let eff_hap_dp = hap_dp.max(dp_dense.div_ceil(2));
             eff_hap_dp.saturating_sub(av.alt_count)
         } else {
@@ -557,6 +561,7 @@ pub fn call_variants(
                 } else if av.diploid_gt_code == 2
                     && av.diploid_gq >= 15
                     && av.ref_count_local <= 2
+                    && vaf >= 0.75
                     && g == "0/1"
                 {
                     g = "1/1";
@@ -569,16 +574,16 @@ pub fn call_variants(
             }
             CallingMode::TumorOnly | CallingMode::PairedSomatic => {
                 // Calibrated somatic quality: overdispersion-dampened binomial LLR (incorporating
-                // BOTH REF and ALT fragments) instead of raw un-dampened ALT-only haplotype_lod sum.
+                // ALL non-this-allele fragments so multiallelic 1/1 sites never inflate QUAL/PL!).
                 // Multi-base non-repeat indels have lower baseline sequencing error (~0.001) than 1-bp SNVs.
                 let min_eps = if av.ref_allele.len().abs_diff(av.alt_allele.len()) >= 2 {
                     0.001
                 } else {
                     0.002
                 };
-                let q = compute_somatic_qual_with_eps(ref_cnt, av.alt_count, mean_bq, min_eps);
+                let q = compute_somatic_qual_with_eps(non_this_cnt, av.alt_count, mean_bq, min_eps);
                 let g = if vaf >= 0.85 { "1/1" } else { "0/1" };
-                let pl_som = compute_somatic_pl(ref_cnt, av.alt_count, mean_bq, q, g);
+                let pl_som = compute_somatic_pl(non_this_cnt, av.alt_count, mean_bq, q, g);
                 (g, (q.round().min(99.0)) as u32, pl_som, q)
             }
         };
@@ -623,7 +628,7 @@ pub fn call_variants(
             (1.0, None)
         };
         let strand_p = if av.alt_fwd + av.alt_rev >= 4 {
-            let (rf, rr) = estimate_local_ref_strand(bg, ref_cnt, av.alt_fwd, av.alt_rev);
+            let (rf, rr) = estimate_local_ref_strand(bg, non_this_cnt, av.alt_fwd, av.alt_rev);
             fisher_exact_two_sided(av.alt_fwd, av.alt_rev, rf, rr)
         } else {
             1.0
@@ -841,15 +846,15 @@ pub fn call_variants(
 
         let dp_dense = profile.depth_at(idx, chrom_id, pos);
 
-        // Suppress obviously misaligned linear-alignment mismatch SNV artifacts inside a passing
-        // Pair-HMM indel span (while protecting clean trans-haplotype SNPs!).
+        // Suppress misaligned linear-alignment mismatch SNV artifacts inside a passing
+        // Pair-HMM indel span (regardless of VAF, while protecting clean trans-haplotype SNPs
+        // and Pair-HMM-confirmed variants!).
         if near_passing_indel && asm_opt.is_none() && inside_indel_span {
             if let Some(o) = obs_opt {
                 let o_cnt = o.total();
-                let o_vaf = o_cnt as f64 / dp_dense.max(o_cnt).max(1) as f64;
                 let is_dirty = o.clipped_cnt.saturating_mul(3) >= o_cnt
                     || o.near_end_cnt.saturating_mul(3) >= o_cnt;
-                if o_vaf < 0.30 && is_dirty {
+                if is_dirty {
                     continue;
                 }
             }
@@ -990,9 +995,9 @@ pub fn call_variants(
                 compute_diploid_gt(non_this_cnt, alt_cnt, mean_bq, gnomad_af)
             }
             CallingMode::TumorOnly | CallingMode::PairedSomatic => {
-                let q = compute_somatic_qual(ref_cnt, alt_cnt, mean_bq);
+                let q = compute_somatic_qual(non_this_cnt, alt_cnt, mean_bq);
                 let g = if vaf >= 0.85 { "1/1" } else { "0/1" };
-                let pl_som = compute_somatic_pl(ref_cnt, alt_cnt, mean_bq, q, g);
+                let pl_som = compute_somatic_pl(non_this_cnt, alt_cnt, mean_bq, q, g);
                 (g, (q.round().min(99.0)) as u32, pl_som, q)
             }
         };
@@ -1014,7 +1019,7 @@ pub fn call_variants(
         );
 
         let strand_p = if alt_cnt >= 4 {
-            let (rf, rr) = estimate_local_ref_strand(bg, ref_cnt, alt_fwd, alt_rev);
+            let (rf, rr) = estimate_local_ref_strand(bg, non_this_cnt, alt_fwd, alt_rev);
             fisher_exact_two_sided(alt_fwd, alt_rev, rf, rr)
         } else {
             1.0
@@ -1066,7 +1071,11 @@ pub fn call_variants(
         if !use_asm && alt_cnt >= 4 && (near_end_cnt as f64 / alt_cnt as f64) >= cfg.max_near_end_frac {
             filters.push("READ_END_BIAS");
         }
-        if !use_asm && alt_cnt >= 4 && (clipped_cnt as f64 / alt_cnt as f64) >= cfg.max_clip_frac {
+        if !use_asm
+            && alt_cnt >= 4
+            && (clipped_cnt as f64 / alt_cnt as f64) >= cfg.max_clip_frac
+            && !(near_passing_indel && vaf >= 0.20 && mean_bq >= 25.0)
+        {
             filters.push("CLIP_ARTIFACT");
         }
         if cfg.mode == CallingMode::TumorOnly {

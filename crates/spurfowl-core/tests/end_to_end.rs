@@ -2417,3 +2417,670 @@ fn test_target_sharded_parallel_merge_determinism_1_vs_4_vs_8() {
         }
     }
 }
+
+#[test]
+fn test_wave2_audit_regressions_multiallelic_se_indel_het_gt_del_overhang_and_bat25() {
+    use rustc_hash::FxHashMap;
+    use spurfowl_core::active_region::AssembledVariant;
+    use spurfowl_core::biomarkers::compute_msi;
+    use spurfowl_core::microbial::MicrobialAccum;
+    use spurfowl_core::pileup::{pack_alt_key, BgTileCounts, CompactAltObs, ProfileResult, StreamQcStats};
+    use spurfowl_core::seq::base_to_2bit;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- 1. SF-P0-1 (Multiallelic somatic QUAL/PL/Fisher) & SF-P1-3 (SE large indel) & SF-P2-1 (compare min_normal_dp) ---
+    let mut seq = gen_dna(123456, 4000);
+    seq[1199] = b'A'; // pos=1200 (1-based)
+    seq[1399] = b'C'; // pos=1400 (1-based)
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1000,
+        end_1based: 2500,
+        gene_name: "TEST".into(),
+    }];
+    let sidx = dir.path().join("multi.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 100,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+    let empty_prof = |dp: u16| ProfileResult {
+        target_depth: vec![dp; idx.header().total_padded_bp as usize],
+        depth_overflow: FxHashMap::default(),
+        alt_obs: FxHashMap::default(),
+        bg_tiles: vec![BgTileCounts::default(); 16],
+        bg_tile_offsets: vec![0],
+        target_read_counts: vec![100],
+        target_base_counts: vec![100 * idx.targets()[0].seq_len as u64],
+        assembled_variants: Vec::new(),
+        active_haplotypes: Vec::new(),
+        indel_hints: FxHashMap::default(),
+        tracked_sites: FxHashMap::default(),
+        builtin_fp_counts: Vec::new(),
+        msi_counts: Vec::new(),
+        microbial_accum: MicrobialAccum::default(),
+        qc: StreamQcStats::default(),
+    };
+    let mut tum = empty_prof(100);
+    let mut nrm = empty_prof(100);
+    // pos=1200: homozygous germline A>G (97/100 in T, 100/100 in N) + 3% 3rd-base A>T seq error in T
+    tum.alt_obs.insert(
+        pack_alt_key(0, 1200, base_to_2bit(b'G')),
+        CompactAltObs {
+            alt_fwd: 49, alt_rev: 48, alt_f1r2: 49, alt_f2r1: 48,
+            bq_sum: 97 * 35, mapq_sum: 97 * 60, near_end_cnt: 0, clipped_cnt: 0,
+        },
+    );
+    nrm.alt_obs.insert(
+        pack_alt_key(0, 1200, base_to_2bit(b'G')),
+        CompactAltObs {
+            alt_fwd: 50, alt_rev: 50, alt_f1r2: 50, alt_f2r1: 50,
+            bq_sum: 100 * 35, mapq_sum: 100 * 60, near_end_cnt: 0, clipped_cnt: 0,
+        },
+    );
+    tum.alt_obs.insert(
+        pack_alt_key(0, 1200, base_to_2bit(b'T')),
+        CompactAltObs {
+            alt_fwd: 2, alt_rev: 1, alt_f1r2: 2, alt_f2r1: 1,
+            bq_sum: 3 * 25, mapq_sum: 3 * 60, near_end_cnt: 0, clipped_cnt: 0,
+        },
+    );
+    // Control pos=1400: biallelic C>T 3% Q25 error
+    tum.alt_obs.insert(
+        pack_alt_key(0, 1400, base_to_2bit(b'T')),
+        CompactAltObs {
+            alt_fwd: 2, alt_rev: 1, alt_f1r2: 2, alt_f2r1: 1,
+            bq_sum: 3 * 25, mapq_sum: 3 * 60, near_end_cnt: 0, clipped_cnt: 0,
+        },
+    );
+    let mut cfg = PairedSomaticConfig::default();
+    cfg.variant_cfg.min_vaf = 0.02;
+    cfg.variant_cfg.min_alt = 3;
+    let rep = run_paired_somatic(&idx, "T", &tum, "N", &nrm, None, None, None, &cfg);
+    let multi_err = rep
+        .variants
+        .iter()
+        .find(|v| v.base.pos == 1200 && v.base.alt_allele == "T")
+        .expect("multiallelic 3rd-base error should be evaluated");
+    let ctrl_err = rep
+        .variants
+        .iter()
+        .find(|v| v.base.pos == 1400 && v.base.alt_allele == "T")
+        .expect("biallelic control error should be evaluated");
+    assert!(
+        (multi_err.base.qual - ctrl_err.base.qual).abs() < 1e-6,
+        "SF-P0-1: multiallelic QUAL ({:.2}) must match biallelic control ({:.2})",
+        multi_err.base.qual,
+        ctrl_err.base.qual
+    );
+    assert!(
+        (multi_err.tlod - ctrl_err.tlod).abs() < 1e-6
+            && (multi_err.fisher_p - ctrl_err.fisher_p).abs() < 1e-9,
+        "SF-P0-1: multiallelic TLOD/FisherP must match biallelic control"
+    );
+    assert_ne!(
+        multi_err.somatic_class,
+        SomaticClass::Somatic,
+        "SF-P0-1: 3% Q25 error on 1/1 germline site must NOT be Somatic PASS"
+    );
+
+    // SF-P1-3: Single-end 52-bp CALR-like deletion (concordant_pairs=0, f1r2=f2r1=0, balanced fwd/rev)
+    let mut se_tum = empty_prof(100);
+    se_tum.qc.concordant_pairs = 0; // single-end library
+    let ref53 = seq[1099..1152].to_vec();
+    let alt1 = vec![seq[1099]];
+    se_tum.assembled_variants.push(AssembledVariant {
+        target_id: 0,
+        chrom_id: 0,
+        pos: 1100,
+        ref_allele: ref53,
+        alt_allele: alt1,
+        alt_count: 35,
+        ref_count_local: 65,
+        alt_fwd: 17,
+        alt_rev: 18,
+        alt_f1r2: 0,
+        alt_f2r1: 0,
+        bq_sum: 35 * 35,
+        mapq_sum: 35 * 55,
+        haplotype_lod: 80.0,
+        is_itd: false,
+        diploid_gt_code: 1,
+        diploid_gq: 99,
+        diploid_qual: 400.0,
+    });
+    // Also plant a 1-strand SE artifact at pos=1600 (alt_fwd=35, alt_rev=0) -> must be rejected!
+    let ref53_art = seq[1599..1652].to_vec();
+    let alt1_art = vec![seq[1599]];
+    se_tum.assembled_variants.push(AssembledVariant {
+        target_id: 0,
+        chrom_id: 0,
+        pos: 1600,
+        ref_allele: ref53_art,
+        alt_allele: alt1_art,
+        alt_count: 35,
+        ref_count_local: 65,
+        alt_fwd: 35,
+        alt_rev: 0,
+        alt_f1r2: 0,
+        alt_f2r1: 0,
+        bq_sum: 35 * 35,
+        mapq_sum: 35 * 55,
+        haplotype_lod: 80.0,
+        is_itd: false,
+        diploid_gt_code: 1,
+        diploid_gq: 99,
+        diploid_qual: 400.0,
+    });
+    let se_rep = run_paired_somatic(
+        &idx,
+        "SE_T",
+        &se_tum,
+        "SE_N",
+        &empty_prof(100),
+        None,
+        None,
+        None,
+        &PairedSomaticConfig::default(),
+    );
+    let se_calr = se_rep
+        .variants
+        .iter()
+        .find(|v| v.base.pos == 1100)
+        .expect("SE 52-bp DEL must be called");
+    assert_eq!(
+        se_calr.somatic_class,
+        SomaticClass::Somatic,
+        "SF-P1-3: balanced single-end 52-bp DEL must pass as Somatic, got {:?}",
+        se_calr.base.filters
+    );
+    let se_art = se_rep
+        .variants
+        .iter()
+        .find(|v| v.base.pos == 1600)
+        .expect("SE 1-strand 52-bp DEL should be evaluated");
+    assert_ne!(
+        se_art.somatic_class,
+        SomaticClass::Somatic,
+        "SF-P1-3: 1-strand single-end 52-bp DEL must still be rejected"
+    );
+
+    // --- 2. SF-P1-4 (Germline het indels stay 0/1 even under hap-sorted REF-first arrival)
+    //     & SF-P1-5 (Zero phantom overhang PASS SNVs inside 52-bp deletion span) ---
+    let mut seq2 = gen_dna(555_111, 7000);
+    // Avoid accidental homopolymers near planted sites
+    let t2 = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 500,
+        end_1based: 6000,
+        gene_name: "HETINDEL".into(),
+    }];
+    let sidx2 = dir.path().join("het_indel.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq2.clone())],
+        &t2,
+        &sidx2,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 150,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx2 = MmapIndex::open(&sidx2).unwrap();
+    // Build ALT haplotype with 3-bp DEL at 800, 10-bp DEL at 2300, 52-bp DEL at 3800, 5-bp INS at 5300
+    let mut hap_alt = Vec::with_capacity(seq2.len());
+    hap_alt.extend_from_slice(&seq2[..800]);
+    hap_alt.extend_from_slice(&seq2[803..2300]);
+    hap_alt.extend_from_slice(&seq2[2310..3800]);
+    hap_alt.extend_from_slice(&seq2[3852..5300]);
+    hap_alt.extend_from_slice(b"GCTAG");
+    hap_alt.extend_from_slice(&seq2[5300..]);
+    let mut r1_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut r2_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // Emit ALL REF pairs FIRST, then ALL ALT pairs (worst-case hap-sorted order that previously
+    // triggered REF arrival before tile activation -> av.ref_count_local == 0 -> GT=1/1!)
+    for &is_alt in &[false, true] {
+        let hseq = if is_alt { &hap_alt } else { &seq2 };
+        let mut p = 450usize;
+        while p + 250 < hseq.len().min(6100) {
+            let r1 = hseq[p..p + 150].to_vec();
+            let r2 = revcomp(&hseq[p + 100..p + 250]);
+            r1_pairs.push((r1, vec![b'I'; 150]));
+            r2_pairs.push((r2, vec![b'I'; 150]));
+            p += 9; // ~33x per haplotype -> ~66x diploid
+        }
+    }
+    let hr1 = dir.path().join("het_r1.fq");
+    let hr2 = dir.path().join("het_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&hr1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&hr2).unwrap());
+        for (i, ((s1, q1), (s2, q2))) in r1_pairs.iter().zip(r2_pairs.iter()).enumerate() {
+            writeln!(w1, "@h{i}/1").unwrap();
+            w1.write_all(s1).unwrap();
+            writeln!(w1, "\n+").unwrap();
+            w1.write_all(q1).unwrap();
+            writeln!(w1).unwrap();
+            writeln!(w2, "@h{i}/2").unwrap();
+            w2.write_all(s2).unwrap();
+            writeln!(w2, "\n+").unwrap();
+            w2.write_all(q2).unwrap();
+            writeln!(w2).unwrap();
+        }
+    }
+    let hprof = run_single_pass_profile(
+        &idx2,
+        None,
+        None,
+        &ProfileConfig {
+            r1: hr1,
+            r2: Some(hr2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let hcalls = call_variants(
+        &idx2,
+        &hprof,
+        None,
+        None,
+        None,
+        &VariantCallConfig::for_mode(CallingMode::Germline),
+    );
+    for &site in &[800u32, 2300, 3800, 5300] {
+        let vc = hcalls
+            .iter()
+            .find(|v| (v.pos as i64 - site as i64).abs() <= 10 && v.var_type != "SNV" && v.filters.is_empty())
+            .unwrap_or_else(|| panic!("Expected PASS het indel near {site}, calls={hcalls:#?}"));
+        assert_eq!(
+            vc.genotype, "0/1",
+            "SF-P1-4: 50/50 het indel at {site} must stay 0/1 even under hap-sorted REF-first order, got {} (vaf={:.2})",
+            vc.genotype, vc.vaf
+        );
+    }
+    let phantom_snvs: Vec<_> = hcalls
+        .iter()
+        .filter(|v| v.var_type == "SNV" && v.filters.is_empty() && (3795..=3860).contains(&v.pos))
+        .collect();
+    assert!(
+        phantom_snvs.is_empty(),
+        "SF-P1-5: 52-bp deletion span must NOT emit phantom overhang PASS SNVs, got {phantom_snvs:#?}"
+    );
+
+    // --- 3. SF-P1-2 E2E: 25-bp BAT-25 clonal -5 bp contraction through full alignment + MSI ---
+    seq2 = gen_dna(888_999, 4500);
+    let mut msi_targs = Vec::new();
+    for m in 0..6u32 {
+        let s = 300 + m * 600;
+        let hp_s = (s + 150) as usize;
+        seq2[hp_s - 1] = b'C';
+        for k in 0..25 {
+            seq2[hp_s + k] = b'A';
+        }
+        seq2[hp_s + 25] = b'G';
+        msi_targs.push(TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: s,
+            end_1based: s + 350,
+            gene_name: format!("BAT25_{m}"),
+        });
+    }
+    let sidx3 = dir.path().join("bat25_e2e.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq2.clone())],
+        &msi_targs,
+        &sidx3,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 50,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx3 = MmapIndex::open(&sidx3).unwrap();
+    let br1 = dir.path().join("bat_r1.fq");
+    let br2 = dir.path().join("bat_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&br1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&br2).unwrap());
+        let q150 = vec![b'I'; 150];
+        let mut rid = 0u64;
+        for m in 0..6u32 {
+            let s = (300 + m * 600) as usize;
+            let hp_s = s + 150;
+            // Construct contracted locus sequence (25-bp A -> 20-bp A)
+            let mut contracted = Vec::new();
+            contracted.extend_from_slice(&seq2[hp_s - 120..hp_s]);
+            contracted.extend_from_slice(&[b'A'; 20]);
+            contracted.extend_from_slice(&seq2[hp_s + 25..hp_s + 180]);
+            for k in 0..40usize {
+                let off = (k % 20) + 5;
+                let r1 = &contracted[off..off + 150];
+                let r2 = revcomp(&contracted[off + 40..off + 190]);
+                writeln!(w1, "@b{rid}/1").unwrap();
+                w1.write_all(r1).unwrap();
+                writeln!(w1, "\n+").unwrap();
+                w1.write_all(&q150).unwrap();
+                writeln!(w1).unwrap();
+                writeln!(w2, "@b{rid}/2").unwrap();
+                w2.write_all(&r2).unwrap();
+                writeln!(w2, "\n+").unwrap();
+                w2.write_all(&q150).unwrap();
+                writeln!(w2).unwrap();
+                rid += 1;
+            }
+        }
+    }
+    let bprof = run_single_pass_profile(
+        &idx3,
+        None,
+        None,
+        &ProfileConfig {
+            r1: br1,
+            r2: Some(br2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let msi_rep = compute_msi(&idx3, &bprof.msi_counts, None, 15);
+    assert_eq!(
+        msi_rep.status, "MSI_High",
+        "SF-P1-2 E2E: 25-bp BAT-25 clonal -5bp contraction must be MSI_High, got {msi_rep:?}"
+    );
+    assert_eq!(msi_rep.unstable_loci, 6);
+}
+
+#[test]
+fn test_round3_audit_regressions_multiallelic_strand_hom_itds_and_cis_clip() {
+    use rustc_hash::FxHashMap;
+    use spurfowl_core::microbial::MicrobialAccum;
+    use spurfowl_core::pileup::{pack_alt_key, BgTileCounts, CompactAltObs, ProfileResult, StreamQcStats};
+    use spurfowl_core::seq::base_to_2bit;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. R2-P1-1: Multiallelic 1-strand artifact on 1/1 germline site must get STRAND_BIAS
+    let mut seq = gen_dna(12345, 3000);
+    seq[1199] = b'A';
+    seq[1399] = b'A';
+    let sidx1 = dir.path().join("r3_p1_1.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq.clone())],
+        &[TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1000,
+            end_1based: 2000,
+            gene_name: "G1".into(),
+        }],
+        &sidx1,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 100,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx1 = MmapIndex::open(&sidx1).unwrap();
+    let n_tiles = (idx1.targets()[0].seq_len as usize).div_ceil(50).max(1);
+    let mk_p = || ProfileResult {
+        target_depth: vec![100u16; idx1.header().total_padded_bp as usize],
+        depth_overflow: FxHashMap::default(),
+        alt_obs: FxHashMap::default(),
+        bg_tiles: vec![
+            BgTileCounts { fwd: 50, rev: 50, f1r2: 50, f2r1: 50 };
+            n_tiles
+        ],
+        bg_tile_offsets: vec![0],
+        target_read_counts: vec![100],
+        target_base_counts: vec![100 * idx1.targets()[0].seq_len as u64],
+        assembled_variants: Vec::new(),
+        active_haplotypes: Vec::new(),
+        indel_hints: FxHashMap::default(),
+        tracked_sites: FxHashMap::default(),
+        builtin_fp_counts: Vec::new(),
+        msi_counts: Vec::new(),
+        microbial_accum: MicrobialAccum::default(),
+        qc: StreamQcStats { concordant_pairs: 1000, ..StreamQcStats::default() },
+    };
+    let mut tum = mk_p();
+    let mut nrm = mk_p();
+    tum.alt_obs.insert(
+        pack_alt_key(0, 1200, base_to_2bit(b'G')),
+        CompactAltObs {
+            alt_fwd: 44, alt_rev: 50, alt_f1r2: 47, alt_f2r1: 47,
+            bq_sum: 94 * 35, mapq_sum: 94 * 60, near_end_cnt: 0, clipped_cnt: 0,
+        },
+    );
+    nrm.alt_obs.insert(
+        pack_alt_key(0, 1200, base_to_2bit(b'G')),
+        CompactAltObs {
+            alt_fwd: 50, alt_rev: 50, alt_f1r2: 50, alt_f2r1: 50,
+            bq_sum: 100 * 35, mapq_sum: 100 * 60, near_end_cnt: 0, clipped_cnt: 0,
+        },
+    );
+    for &pos in &[1200u32, 1400] {
+        tum.alt_obs.insert(
+            pack_alt_key(0, pos, base_to_2bit(b'T')),
+            CompactAltObs {
+                alt_fwd: 6, alt_rev: 0, alt_f1r2: 3, alt_f2r1: 3,
+                bq_sum: 6 * 30, mapq_sum: 6 * 60, near_end_cnt: 0, clipped_cnt: 0,
+            },
+        );
+    }
+    let rep = run_paired_somatic(&idx1, "T", &tum, "N", &nrm, None, None, None, &PairedSomaticConfig::default());
+    let m1200 = rep.variants.iter().find(|v| v.base.pos == 1200 && v.base.alt_allele == "T").unwrap();
+    let c1400 = rep.variants.iter().find(|v| v.base.pos == 1400 && v.base.alt_allele == "T").unwrap();
+    assert!((m1200.base.strand_p - c1400.base.strand_p).abs() < 1e-9);
+    assert!(m1200.base.filters.contains(&"STRAND_BIAS"));
+    assert_ne!(m1200.somatic_class, SomaticClass::Somatic);
+
+    // 2. R2-P1-4: 100% Homozygous 48-bp & 60-bp ITDs must genotype 1/1 with VAF == 1.000
+    let seq2 = gen_dna(314159, 6000);
+    let sidx2 = dir.path().join("r3_hom_itd.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq2.clone())],
+        &[TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1000,
+            end_1based: 5000,
+            gene_name: "ITDG".into(),
+        }],
+        &sidx2,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 100,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx2 = MmapIndex::open(&sidx2).unwrap();
+    let mut hom_seq = Vec::new();
+    hom_seq.extend_from_slice(&seq2[..2000]);
+    hom_seq.extend_from_slice(&seq2[1952..2000]); // 48-bp ITD
+    hom_seq.extend_from_slice(&seq2[2000..3500]);
+    hom_seq.extend_from_slice(&seq2[3440..3500]); // 60-bp ITD
+    hom_seq.extend_from_slice(&seq2[3500..]);
+    let ir1 = dir.path().join("hom_itd_1.fq");
+    let ir2 = dir.path().join("hom_itd_2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&ir1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&ir2).unwrap());
+        let q150 = vec![b'I'; 150];
+        let mut rid = 0u64;
+        let mut p = 1200usize;
+        while p + 220 < hom_seq.len().min(5100) {
+            writeln!(w1, "@hi{rid}/1").unwrap();
+            w1.write_all(&hom_seq[p..p + 150]).unwrap();
+            writeln!(w1, "\n+").unwrap();
+            w1.write_all(&q150).unwrap();
+            writeln!(w1).unwrap();
+            writeln!(w2, "@hi{rid}/2").unwrap();
+            w2.write_all(&revcomp(&hom_seq[p + 70..p + 220])).unwrap();
+            writeln!(w2, "\n+").unwrap();
+            w2.write_all(&q150).unwrap();
+            writeln!(w2).unwrap();
+            rid += 1;
+            p += 5;
+        }
+    }
+    let iprof = run_single_pass_profile(
+        &idx2,
+        None,
+        None,
+        &ProfileConfig {
+            r1: ir1,
+            r2: Some(ir2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let icalls = call_variants(&idx2, &iprof, None, None, None, &VariantCallConfig::for_mode(CallingMode::Germline));
+    for expected_len in [48usize, 60] {
+        let itd = icalls
+            .iter()
+            .find(|c| c.var_type == "ITD" && c.ref_allele.len().abs_diff(c.alt_allele.len()) == expected_len)
+            .unwrap_or_else(|| panic!("Expected {expected_len}-bp ITD call, got {icalls:#?}"));
+        assert_eq!(itd.genotype, "1/1", "R2-P1-4: 100% HOM {expected_len}-bp ITD must be 1/1, got {itd:?}");
+        assert!(itd.vaf >= 0.95, "R2-P1-4: 100% HOM {expected_len}-bp ITD VAF must be >=0.95, got {:.3}", itd.vaf);
+    }
+
+    // 2b. R3-P2-1: 100% homozygous 140-bp ITD on 250-bp reads (Pair-HMM band cap widened 120 -> 200)
+    let mut hom140_seq = Vec::new();
+    hom140_seq.extend_from_slice(&seq2[..3000]);
+    hom140_seq.extend_from_slice(&seq2[2860..3000]); // 140-bp ITD
+    hom140_seq.extend_from_slice(&seq2[3000..]);
+    let ir140_1 = dir.path().join("hom_itd140_1.fq");
+    let ir140_2 = dir.path().join("hom_itd140_2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&ir140_1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&ir140_2).unwrap());
+        let q250 = vec![b'I'; 250];
+        let mut rid = 0u64;
+        let mut p = 2100usize;
+        while p + 330 < hom140_seq.len().min(4100) {
+            writeln!(w1, "@hl{rid}/1").unwrap();
+            w1.write_all(&hom140_seq[p..p + 250]).unwrap();
+            writeln!(w1, "\n+").unwrap();
+            w1.write_all(&q250).unwrap();
+            writeln!(w1).unwrap();
+            writeln!(w2, "@hl{rid}/2").unwrap();
+            w2.write_all(&revcomp(&hom140_seq[p + 80..p + 330])).unwrap();
+            writeln!(w2, "\n+").unwrap();
+            w2.write_all(&q250).unwrap();
+            writeln!(w2).unwrap();
+            rid += 1;
+            p += 8;
+        }
+    }
+    let iprof140 = run_single_pass_profile(
+        &idx2,
+        None,
+        None,
+        &ProfileConfig {
+            r1: ir140_1,
+            r2: Some(ir140_2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let icalls140 = call_variants(&idx2, &iprof140, None, None, None, &VariantCallConfig::for_mode(CallingMode::Germline));
+    let itd140 = icalls140
+        .iter()
+        .find(|c| c.var_type == "ITD" && c.ref_allele.len().abs_diff(c.alt_allele.len()) == 140)
+        .unwrap_or_else(|| panic!("Expected 140-bp ITD call, got {icalls140:#?}"));
+    assert_eq!(itd140.genotype, "1/1", "R3-P2-1: 100% HOM 140-bp ITD must be 1/1, got {itd140:?}");
+    assert!(itd140.vaf >= 0.95, "R3-P2-1: 100% HOM 140-bp ITD VAF must be >=0.95, got {:.3}", itd140.vaf);
+
+    // 3. R2-P2-2: Cis SNV 5 bp from a passing 52-bp DEL must PASS (not CLIP_ARTIFACT)
+    let seq3 = gen_dna(555_111, 6000);
+    let sidx3 = dir.path().join("r3_cis.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq3.clone())],
+        &[TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 500,
+            end_1based: 5000,
+            gene_name: "CISG".into(),
+        }],
+        &sidx3,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 150,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx3 = MmapIndex::open(&sidx3).unwrap();
+    let mut hap1 = Vec::new();
+    hap1.extend_from_slice(&seq3[..2500]);
+    hap1[2494] = if seq3[2494] == b'A' { b'G' } else { b'A' }; // 1-based 2495, 5 bp left of 52-bp DEL
+    hap1.extend_from_slice(&seq3[2552..]);
+    let cr1 = dir.path().join("cis_1.fq");
+    let cr2 = dir.path().join("cis_2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&cr1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&cr2).unwrap());
+        let q150 = vec![b'I'; 150];
+        let mut rid = 0u64;
+        for hseq in [&hap1, &seq3] {
+            let mut p = 1800usize;
+            while p + 220 < 3400 {
+                writeln!(w1, "@c{rid}/1").unwrap();
+                w1.write_all(&hseq[p..p + 150]).unwrap();
+                writeln!(w1, "\n+").unwrap();
+                w1.write_all(&q150).unwrap();
+                writeln!(w1).unwrap();
+                writeln!(w2, "@c{rid}/2").unwrap();
+                w2.write_all(&revcomp(&hseq[p + 70..p + 220])).unwrap();
+                writeln!(w2, "\n+").unwrap();
+                w2.write_all(&q150).unwrap();
+                writeln!(w2).unwrap();
+                rid += 1;
+                p += 8;
+            }
+        }
+    }
+    let cprof = run_single_pass_profile(
+        &idx3,
+        None,
+        None,
+        &ProfileConfig {
+            r1: cr1,
+            r2: Some(cr2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let ccalls = call_variants(&idx3, &cprof, None, None, None, &VariantCallConfig::for_mode(CallingMode::Germline));
+    let cis_snv = ccalls.iter().find(|c| c.pos == 2495 && c.var_type == "SNV").expect("Cis SNV at 2495 must be called");
+    assert!(
+        cis_snv.is_pass(),
+        "R2-P2-2: Cis SNV 5 bp from passing 52-bp DEL must PASS, got filters={:?}",
+        cis_snv.filters
+    );
+}
