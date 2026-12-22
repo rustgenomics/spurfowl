@@ -11,17 +11,21 @@
 use crate::error::{Result, SpurfowlError};
 use crate::index::MmapIndex;
 use crate::pileup::{pack_genomic_key, MsiLocusCounts, ProfileResult};
-use crate::sann::{MmapAnn, SannBinding, GNOMAD_FLAG_COMMON_BAF};
+use crate::sann::{
+    read_msi_pon_tsv, MmapAnn, MsiPonEntry, MsiPonRecord, SannBinding, GNOMAD_FLAG_COMMON_BAF,
+};
+use crate::seq::canonical_chrom;
+use crate::sprof::read_sprof_with_meta;
 use crate::variants::VariantCall;
-use genomics_core::stats::{chi2_sf, regularized_gamma_q};
+use genomics_core::stats::{chi2_sf, ln_gamma, regularized_gamma_q};
 use genomics_qc::sex::{
     is_grch38_chrx_non_par, is_grch38_chrx_non_par_pos1, GRCH38_CHRY_NON_PAR,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Tumor Mutational Burden (TMB) summary with exact callable target-BED denominator.
 #[derive(Clone, Debug)]
@@ -170,11 +174,467 @@ pub struct MsiReport {
     pub loci: Vec<MsiLocusResult>,
 }
 
+/// Loaded standalone per-locus normal MSI Panel-of-Normals table (`.msipon.tsv` / `.msipon.tsv.gz`).
+///
+/// Keyed by `(canonical_chrom, start_1based, end_1based)` so UCSC (`chr1`, `chrM`) and Ensembl
+/// (`1`, `MT`) chromosome names resolve transparently.
+#[derive(Clone, Debug, Default)]
+pub struct MsiPonTable {
+    by_locus: FxHashMap<(String, u32, u32), MsiPonEntry>,
+}
+
+impl MsiPonTable {
+    /// Build a lookup table from decoded [`MsiPonEntry`] records.
+    pub fn from_entries(entries: Vec<MsiPonEntry>) -> Self {
+        let mut by_locus = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+        for e in entries {
+            let key = (canonical_chrom(&e.chrom), e.start_1based, e.end_1based);
+            by_locus.insert(key, e);
+        }
+        Self { by_locus }
+    }
+
+    /// Load a standalone `.msipon.tsv` or `.msipon.tsv.gz` file via `genomics_anno::read_msi_pon_tsv`.
+    pub fn from_tsv(path: &Path) -> Result<Self> {
+        let entries = read_msi_pon_tsv(path)?;
+        Ok(Self::from_entries(entries))
+    }
+
+    /// Lookup a locus by chromosome name and 1-based inclusive `[start_1based, end_1based]`.
+    #[inline]
+    pub fn lookup(&self, chrom: &str, start_1based: u32, end_1based: u32) -> Option<&MsiPonEntry> {
+        let canon = canonical_chrom(chrom);
+        self.by_locus.get(&(canon, start_1based, end_1based))
+    }
+
+    /// Number of indexed normal PoN loci loaded.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.by_locus.len()
+    }
+
+    /// Returns `true` if the table has no loci.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.by_locus.is_empty()
+    }
+}
+
+/// Unified per-locus normal PoN baseline view constructed from either a standalone [`MsiPonEntry`]
+/// or an embedded `.gann` [`MsiPonRecord`].
+#[derive(Copy, Clone, Debug)]
+struct MsiPonLocusView {
+    n_normals: u16,
+    p_ref_mean: f64,
+    p_ref_sd: f64,
+    p_del2_mean: f64,
+    p_del2_sd: f64,
+    p_del3p_mean: f64,
+    p_del3p_sd: f64,
+    p_del3p_p95: f64,
+    germline_poly_rate: f64,
+}
+
+impl MsiPonLocusView {
+    fn from_entry(e: &MsiPonEntry) -> Self {
+        Self {
+            n_normals: e.n_normals,
+            p_ref_mean: e.p_ref_mean,
+            p_ref_sd: e.p_ref_sd,
+            p_del2_mean: e.p_del2_mean,
+            p_del2_sd: e.p_del2_sd,
+            p_del3p_mean: e.p_del3p_mean,
+            p_del3p_sd: e.p_del3p_sd,
+            p_del3p_p95: e.p_del3p_p95,
+            germline_poly_rate: e.germline_poly_rate,
+        }
+    }
+
+    fn from_record(r: &MsiPonRecord) -> Self {
+        Self {
+            n_normals: r.n_normals,
+            p_ref_mean: r.p_ref_mean(),
+            p_ref_sd: r.p_ref_sd(),
+            p_del2_mean: r.p_del2_mean(),
+            p_del2_sd: r.p_del2_sd(),
+            p_del3p_mean: r.p_del3p_mean(),
+            p_del3p_sd: r.p_del3p_sd(),
+            p_del3p_p95: r.p_del3p_p95(),
+            germline_poly_rate: r.germline_poly_rate(),
+        }
+    }
+}
+
+/// Build per-locus empirical normal MSI Panel-of-Normals entries from a cohort of normal
+/// `msi_counts` slices aligned to `idx.msi_loci()`.
+///
+/// For each `.sidx` microsatellite locus with at least `min_normals` normals having
+/// `spanning_reads >= min_dp`, computes empirical mean/SD of `P_Ref`, `P_Del1`, `P_Del2`,
+/// `P_Del3Plus`, the empirical 95th-percentile ceiling `P_Del3Plus_P95`, and the cross-ancestry
+/// `Germline_Poly_Rate` (fraction of normals carrying a shifted non-ref peak `>= 0.25` at
+/// `|delta| >= 2 * motif_len`).
+pub fn build_msi_pon_from_histograms(
+    idx: &MmapIndex,
+    normal_cohorts: &[Vec<MsiLocusCounts>],
+    min_dp: u32,
+    min_normals: usize,
+) -> Vec<MsiPonEntry> {
+    let loci_def = idx.msi_loci();
+    let min_n = min_normals.max(1);
+    let mut entries = Vec::new();
+
+    for (i, loc) in loci_def.iter().enumerate() {
+        let ref_bp = (loc.repeat_bp as usize).min(64);
+        let ml = (loc.motif_len as usize).max(1);
+        let mut v_ref: Vec<f64> = Vec::new();
+        let mut v_d1: Vec<f64> = Vec::new();
+        let mut v_d2: Vec<f64> = Vec::new();
+        let mut v_d3p: Vec<f64> = Vec::new();
+        let mut poly_cnt = 0usize;
+
+        for norm in normal_cohorts {
+            let Some(nc) = norm.get(i) else { continue };
+            let span: u32 = nc.len_hist.iter().map(|&c| c as u32).sum();
+            if span < min_dp {
+                continue;
+            }
+            let tot = span as f64;
+            // Use the exact same `collapse_msi_rel7` binning as `compute_msi_with_pon` so
+            // dinucleotide (`ml = 2`) and trinucleotide (`ml = 3`) loci with non-exact-multiple
+            // intermediate indel lengths project identically in PoN construction and scoring.
+            let k7 = collapse_msi_rel7(&nc.len_hist, ref_bp, ml);
+            let p_ref = k7[1] as f64 / tot;
+            let p_d1 = k7[2] as f64 / tot;
+            let p_d2 = k7[3] as f64 / tot;
+            let p_d3p = (k7[4] + k7[5] + k7[6]) as f64 / tot;
+
+            // Detect germline length polymorphism in this normal: a distinct shifted non-ref peak
+            // at `|delta| >= 2 * ml` with >= 25% of spanning reads (or a local mode >= 20% whose
+            // +-ml shoulder sums to >= 30%), never firing on monotonic polymerase stutter.
+            let mut is_poly = false;
+            for b in 0..65usize {
+                if b.abs_diff(ref_bp) < 2 * ml {
+                    continue;
+                }
+                let f = nc.len_hist[b] as f64 / tot;
+                if f >= 0.25 {
+                    is_poly = true;
+                    break;
+                }
+                if f >= 0.20 {
+                    let left = if b >= ml { nc.len_hist[b - ml] } else { 0 };
+                    let right = if b + ml < 65 { nc.len_hist[b + ml] } else { 0 };
+                    let cur = nc.len_hist[b];
+                    if cur >= left && cur >= right {
+                        let win = (left as u32 + cur as u32 + right as u32) as f64 / tot;
+                        if win >= 0.30 {
+                            is_poly = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_poly {
+                poly_cnt += 1;
+            }
+            v_ref.push(p_ref);
+            v_d1.push(p_d1);
+            v_d2.push(p_d2);
+            v_d3p.push(p_d3p);
+        }
+
+        let n = v_ref.len();
+        if n < min_n {
+            continue;
+        }
+        let mean_sd = |xs: &[f64]| -> (f64, f64) {
+            let nf = xs.len() as f64;
+            let mean = xs.iter().sum::<f64>() / nf;
+            let sd = if xs.len() >= 2 {
+                let var = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (nf - 1.0);
+                var.max(0.0).sqrt()
+            } else {
+                0.0
+            };
+            (mean.clamp(0.0, 1.0), sd.clamp(0.0, 1.0))
+        };
+        let (p_ref_mean, p_ref_sd) = mean_sd(&v_ref);
+        let (p_del1_mean, p_del1_sd) = mean_sd(&v_d1);
+        let (p_del2_mean, p_del2_sd) = mean_sd(&v_d2);
+        let (p_del3p_mean, p_del3p_sd) = mean_sd(&v_d3p);
+        v_d3p.sort_unstable_by(|a, b| a.total_cmp(b));
+        let p_del3p_p95 = if n == 1 {
+            v_d3p[0]
+        } else {
+            let pos = 0.95 * (n - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(n - 1);
+            let frac = pos - lo as f64;
+            (v_d3p[lo] * (1.0 - frac) + v_d3p[hi] * frac).clamp(0.0, 1.0)
+        };
+        let germline_poly_rate = (poly_cnt as f64 / n as f64).clamp(0.0, 1.0);
+        let end_1based = loc.genomic_start.saturating_add(loc.repeat_bp.saturating_sub(1) as u32);
+        entries.push(MsiPonEntry {
+            chrom: idx.chrom_name(loc.chrom_id).to_owned(),
+            start_1based: loc.genomic_start,
+            end_1based,
+            motif_len: loc.motif_len,
+            ref_repeats: loc.ref_copies,
+            n_normals: n.min(u16::MAX as usize) as u16,
+            p_ref_mean,
+            p_ref_sd,
+            p_del1_mean,
+            p_del1_sd,
+            p_del2_mean,
+            p_del2_sd,
+            p_del3p_mean,
+            p_del3p_sd,
+            p_del3p_p95,
+            germline_poly_rate,
+        });
+    }
+
+    entries
+}
+
+/// Build per-locus empirical normal MSI Panel-of-Normals entries directly from `.sprof` checkpoints.
+pub fn build_msi_pon_from_sprof_paths(
+    idx: &MmapIndex,
+    sprof_paths: &[PathBuf],
+    min_dp: u32,
+    min_normals: usize,
+) -> Result<Vec<MsiPonEntry>> {
+    let mut cohorts = Vec::with_capacity(sprof_paths.len());
+    for p in sprof_paths {
+        let (prof, _) = read_sprof_with_meta(p, idx)?;
+        cohorts.push(prof.msi_counts);
+    }
+    Ok(build_msi_pon_from_histograms(idx, &cohorts, min_dp, min_normals))
+}
+
+/// Exact Dirichlet-Multinomial log-probability (up to the data-only multinomial coefficient)
+/// for a 7-bin relative repeat-length histogram `k` under probability vector `q` and total
+/// concentration `alpha0` (capping effective sample size `N_eff = N * alpha0 / (N + alpha0)`).
+#[inline]
+fn dirichlet_multinomial_ll(k: &[u32; 7], n_tot: f64, alpha0: f64, q: &[f64; 7]) -> f64 {
+    let mut ll = ln_gamma(alpha0) - ln_gamma(n_tot + alpha0);
+    for j in 0..7 {
+        let aj = (alpha0 * q[j]).max(1e-6);
+        let kj = k[j] as f64;
+        if kj > 0.0 {
+            ll += ln_gamma(kj + aj) - ln_gamma(aj);
+        }
+    }
+    ll
+}
+
+/// Collapse a 65-bin repeat-length histogram into 7 relative repeat-unit offset bins around
+/// `ref_bp` in steps of `ml`: `[>ref, ref, -1, -2, -3, -4, <=-5]`.
+#[inline]
+fn collapse_msi_rel7(hist: &[u16; 65], ref_bp: usize, ml: usize) -> [u32; 7] {
+    let mut k = [0u32; 7];
+    for (b, &c) in hist.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        let cu = c as u32;
+        if b > ref_bp {
+            k[0] += cu;
+        } else if b == ref_bp {
+            k[1] += cu;
+        } else {
+            let diff = ref_bp - b;
+            let step = diff.div_ceil(ml); // 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, >=5 -> <=-5
+            let idx_bin = (1 + step).min(6);
+            k[idx_bin] += cu;
+        }
+    }
+    k
+}
+
+/// Detect whether a tumor repeat-length histogram represents a clean private germline heterozygote
+/// at a single `-2..-4` repeat-unit offset (balanced WT + genuinely unimodal shifted peak, no
+/// multi-step somatic ladder, and no unexplained deep `<= -5` contraction).
+fn is_private_germline_het_hist(
+    hist: &[u16; 65],
+    ref_bp: usize,
+    ml: usize,
+    t_span: u32,
+    t_del5p: f64,
+) -> bool {
+    if t_del5p >= 0.25 || t_span == 0 {
+        return false;
+    }
+    let t_tot = t_span as f64;
+    // Reference allele cluster `ref_bp ± ml`
+    let ref_lo = ref_bp.saturating_sub(ml);
+    let ref_hi = (ref_bp + ml).min(64);
+    let ref_cluster: u32 = hist[ref_lo..=ref_hi].iter().map(|&c| c as u32).sum();
+    let ref_cluster_frac = ref_cluster as f64 / t_tot;
+    if ref_cluster_frac < 0.25 {
+        return false;
+    }
+    // Use the WT allele's own `-1*ml` stutter ratio as an internal locus stutter calibration
+    // when allowing a decaying `-2*ml` (and `-3*ml`) stutter tail on long `>= 20 bp` tracts.
+    let wt_r1 = if ref_bp >= ml {
+        hist[ref_bp - ml] as f64 / (hist[ref_bp].max(1) as f64)
+    } else {
+        0.0
+    };
+    for d in 2..=4usize {
+        if ref_bp < d * ml {
+            continue;
+        }
+        let center = ref_bp - d * ml;
+        let left = if center >= ml { hist[center - ml] as u32 } else { 0 };
+        let right = if center + ml < 65 {
+            hist[center + ml] as u32
+        } else {
+            0
+        };
+        let core = hist[center] as u32;
+        // Require the shifted germline allele to be genuinely unimodal (`core >= 1.5 * left`, and
+        // `core >= 1.5 * right` for `d >= 3`; for `d == 2`, `center + ml == ref_bp - ml` carries
+        // additive WT `-1` stutter so require `core > right` on the right shoulder), so flat
+        // multi-step somatic ladders (e.g. `-3/-4/-5` at 45/40/15%) are never vetoed in the
+        // 35%-50% purity window while 30:70 `-2 bp` germline hets remain cleanly recognized.
+        let right_ok = if d == 2 {
+            core > right
+        } else {
+            core.saturating_mul(2) >= right.saturating_mul(3)
+        };
+        if core.saturating_mul(2) < left.saturating_mul(3) || !right_ok {
+            continue;
+        }
+        let sh_lo = center.saturating_sub(ml);
+        let sh_hi = (center + ml).min(64);
+        // On `>= 20 bp` tracts whose WT allele exhibits PCR stutter (`wt_r1 >= 0.20`), allow a
+        // strictly decaying `-2*ml` (and `-3*ml`) stutter tail on the shifted germline allele
+        // proportional to the WT allele's own stutter rather than a rigid `±ml` box cutoff.
+        let mut tail_lo = sh_lo;
+        let wt_tail_ok = ref_bp >= 20
+            && wt_r1 >= 0.20
+            && center >= 2 * ml
+            && (hist[center - 2 * ml] as u32) <= left;
+        if wt_tail_ok {
+            tail_lo = center - 2 * ml;
+            if center >= 3 * ml && hist[center - 3 * ml] <= hist[center - 2 * ml] {
+                tail_lo = center - 3 * ml;
+            }
+        }
+        let shift_cluster: u32 = hist[tail_lo..=sh_hi].iter().map(|&c| c as u32).sum();
+        let shift_frac = shift_cluster as f64 / t_tot;
+        if shift_frac < 0.25 {
+            continue;
+        }
+        // Stricter `t_del5p < 0.05` for `d <= 3`, relaxing only on `>= 20 bp` tracts in proportion
+        // to the WT allele's own stutter when the shifted tail decays monotonically.
+        if d <= 3 {
+            let max_del5p = if wt_tail_ok {
+                (0.05 + shift_frac * (wt_r1 * 0.35)).min(0.16)
+            } else {
+                0.05
+            };
+            if t_del5p >= max_del5p {
+                continue;
+            }
+        }
+        // Check union of `{ref_bp ± ml}` (plus WT `-2*ml` stutter on `>= 20 bp` wide-stutter tracts)
+        // and `{tail_lo..=sh_hi}` covers >= 92% of all reads.
+        let wt_m2_bin = if ref_bp >= 20
+            && wt_r1 >= 0.20
+            && ref_bp >= 2 * ml
+            && hist[ref_bp - 2 * ml] <= hist[ref_bp - ml]
+        {
+            Some(ref_bp - 2 * ml)
+        } else {
+            None
+        };
+        let mut covered = 0u32;
+        for (b, &c) in hist.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            if (b >= ref_lo && b <= ref_hi)
+                || (b >= tail_lo && b <= sh_hi)
+                || wt_m2_bin == Some(b)
+            {
+                covered += c as u32;
+            }
+        }
+        if (covered as f64 / t_tot) >= 0.92 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect whether a repeat-length histogram represents a clean unimodal homozygous germline
+/// `-2..-4` repeat-unit deletion (`t_ref < 0.02`, single sharp normal-stutter peak at
+/// `center = ref_bp - d * ml` with `>= 90%` of reads in `[center - 2*ml, center + ml]` and
+/// `hist[center] >= 1.5 * hist[center ± ml]`), preventing homozygous germline length alleles
+/// from triggering false MSI-High while preserving deep `<= -5` clonal contractions and
+/// broadened multi-step somatic ladders.
+fn is_clean_germline_hom_del_hist(
+    hist: &[u16; 65],
+    ref_bp: usize,
+    ml: usize,
+    t_span: u32,
+    t_ref: f64,
+) -> bool {
+    if t_span == 0 || t_ref >= 0.02 {
+        return false;
+    }
+    let t_tot = t_span as f64;
+    for d in 2..=4usize {
+        if ref_bp < d * ml {
+            continue;
+        }
+        let center = ref_bp - d * ml;
+        let core = hist[center] as u32;
+        let left = if center >= ml { hist[center - ml] as u32 } else { 0 };
+        let right = if center + ml < 65 {
+            hist[center + ml] as u32
+        } else {
+            0
+        };
+        if core.saturating_mul(2) < left.saturating_mul(3)
+            || core.saturating_mul(2) < right.saturating_mul(3)
+        {
+            continue;
+        }
+        if center >= 2 * ml && (hist[center - 2 * ml] as u32) > left {
+            continue;
+        }
+        let lo = center.saturating_sub(2 * ml);
+        let hi = (center + ml).min(64);
+        let covered: u32 = hist[lo..=hi].iter().map(|&c| c as u32).sum();
+        if (covered as f64 / t_tot) >= 0.90 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compute MSI across all `.sidx` microsatellite loci (tumor-only baseline or paired vs normal).
 pub fn compute_msi(
     idx: &MmapIndex,
     tumor_msi: &[MsiLocusCounts],
     normal_msi: Option<&[MsiLocusCounts]>,
+    min_spanning: u32,
+) -> MsiReport {
+    compute_msi_with_pon(idx, tumor_msi, normal_msi, None, None, min_spanning)
+}
+
+/// Compute MSI across all `.sidx` microsatellite loci with optional dual-path Panel-of-Normals
+/// baseline (`msi_pon` standalone `.msipon.tsv[.gz]` taking precedence over `.gann` `SECTION_MSI_PON`)
+/// and overdispersed Dirichlet-Multinomial PoN-free fallback.
+pub fn compute_msi_with_pon(
+    idx: &MmapIndex,
+    tumor_msi: &[MsiLocusCounts],
+    normal_msi: Option<&[MsiLocusCounts]>,
+    msi_pon: Option<&MsiPonTable>,
+    ann: Option<&MmapAnn>,
     min_spanning: u32,
 ) -> MsiReport {
     let loci_def = idx.msi_loci();
@@ -189,6 +649,7 @@ pub fn compute_msi(
             continue;
         }
         let ref_bp = (loc.repeat_bp as usize).min(64);
+        let ml = (loc.motif_len as usize).max(1);
         let ref_reads = tc.len_hist[ref_bp] as u32;
         let non_ref_frac = 1.0 - (ref_reads as f64 / t_span as f64);
 
@@ -228,159 +689,252 @@ pub fn compute_msi(
             let is_loh_collapse = novel_tumor_mass < 0.10 && h_tumor <= h_normal + 0.05;
             (p, p < 0.01 && tv_dist >= 0.15 && !is_loh_collapse)
         } else {
-            // Single-sample / tumor-only MSI: model a diploid 1- or 2-allele germline locus PLUS
-            // expected ±1-motif-unit PCR stutter shoulders (and -2 bp stutter on >=16 bp
-            // homopolymers), requiring genuine multi-allele somatic slippage outside the diploid
-            // modal+stutter envelope AND elevated Shannon entropy!
-            let ml = (loc.motif_len as usize).max(1);
-            let mut bins: Vec<(usize, u32)> = Vec::new();
-            let mut entropy = 0.0f64;
+            // Check dual-path MSI PoN: standalone `--msi-pon` overrides embedded `.gann` SECTION_MSI_PON.
+            let chrom_name = idx.chrom_name(loc.chrom_id);
+            let end_1based = loc
+                .genomic_start
+                .saturating_add(loc.repeat_bp.saturating_sub(1) as u32);
+            // Apply `n_normals >= 5` independently to standalone `--msi-pon` BEFORE falling back
+            // to `.gann` `SECTION_MSI_PON` so a sparse standalone entry never shadows a valid
+            // `.gann` entry (and its `germline_poly_rate` mask).
+            let pon_view: Option<MsiPonLocusView> = msi_pon
+                .and_then(|t| t.lookup(chrom_name, loc.genomic_start, end_1based))
+                .map(MsiPonLocusView::from_entry)
+                .filter(|v| v.n_normals >= 5)
+                .or_else(|| {
+                    ann.and_then(|a| {
+                        a.lookup_msi_pon_by_name(chrom_name, loc.genomic_start, end_1based)
+                    })
+                    .map(MsiPonLocusView::from_record)
+                    .filter(|v| v.n_normals >= 5)
+                });
+
             let t_tot = t_span as f64;
-            for (len_b, &c) in tc.len_hist.iter().enumerate() {
-                if c > 0 {
-                    let cu = c as u32;
-                    bins.push((len_b, cu));
-                    let pr = cu as f64 / t_tot;
-                    entropy -= pr * pr.log2();
+            let k7 = collapse_msi_rel7(&tc.len_hist, ref_bp, ml);
+            let t_ref = k7[1] as f64 / t_tot;
+            let t_del2 = k7[3] as f64 / t_tot;
+            let t_del3p = (k7[4] + k7[5] + k7[6]) as f64 / t_tot;
+            let t_del5p = k7[6] as f64 / t_tot;
+
+            if let Some(pon) = pon_view {
+                // True MSIsensor-pro PoN-guided tumor-only classifier:
+                // 1. Mask cross-ancestry germline-polymorphic loci (>= 5% carrier rate in PoN).
+                if pon.germline_poly_rate >= 0.05 {
+                    continue;
                 }
-            }
-            bins.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                // 2. Compare tumor leftward contraction (`p_del3p`, `p_del2`, `p_ref` drop)
+                //    against empirical normal distribution + binomial sampling variance.
+                let sd_del3p = (pon.p_del3p_sd.powi(2)
+                    + (pon.p_del3p_mean.max(0.01) * (1.0 - pon.p_del3p_mean).max(0.01)) / t_tot)
+                    .sqrt()
+                    .max(0.015);
+                let sd_del2 = (pon.p_del2_sd.powi(2)
+                    + (pon.p_del2_mean.max(0.01) * (1.0 - pon.p_del2_mean).max(0.01)) / t_tot)
+                    .sqrt()
+                    .max(0.015);
+                let sd_ref = (pon.p_ref_sd.powi(2)
+                    + (pon.p_ref_mean.max(0.01) * (1.0 - pon.p_ref_mean).max(0.01)) / t_tot)
+                    .sqrt()
+                    .max(0.02);
 
-            let active_min = (t_span / 16).max(2); // >=6.25% per active allele
-            let active_bins = bins.iter().filter(|&&(_, c)| c >= active_min).count() as u32;
-            let (l1, _c1) = bins.first().copied().unwrap_or((ref_bp, 0));
-            let (l2, c2) = bins.get(1).copied().unwrap_or((l1, 0));
-            let top3 = bins.get(2).map(|&(_, c)| c).unwrap_or(0);
-            let third_frac = top3 as f64 / t_tot;
+                let z_del3p = ((t_del3p - pon.p_del3p_mean) / sd_del3p).max(0.0);
+                let z_del2 = ((t_del2 - pon.p_del2_mean) / sd_del2).max(0.0);
+                let z_ref_drop = ((pon.p_ref_mean - t_ref) / sd_ref).max(0.0);
+                let chi2_pon = z_del3p.max(z_del2).powi(2) + 0.5 * z_ref_drop.powi(2);
+                let p_pon = chi2_sf(chi2_pon, 1.5);
 
-            // Accept a second diploid germline peak if it carries >=12.5% of reads (or >=20% even if adjacent)
-            let has_second_germline = c2 >= 3
-                && (c2 * 5 >= t_span || (l1.abs_diff(l2) >= 2 * ml && c2 * 8 >= t_span));
-            // Scale downward PCR contraction stutter envelope smoothly with homopolymer tract length
-            // (`>= 16 bp`: -2 bp; `>= 20 bp`: -3 bp; `>= 28 bp`: -4 bp) so heavy Illumina stutter
-            // on 20–35 bp tracts at 300x stays MSS without masking polydisperse MSI slippage.
-            let allow_down = if loc.motif_len <= 1 && loc.repeat_bp >= 28 {
-                4 * ml
-            } else if loc.motif_len <= 1 && loc.repeat_bp >= 20 {
-                3 * ml
-            } else if loc.motif_len <= 1 && loc.repeat_bp >= 16 {
-                2 * ml
+                // Guard against rare private (<5% AF) single-offset `-2..-4 bp` germline hets and
+                // clean unimodal homozygous `-2..-4 bp` germline deletions while retaining
+                // multi-step somatic slippage ladders and `<= -5 bp` shifts!
+                let private_germ =
+                    is_private_germline_het_hist(&tc.len_hist, ref_bp, ml, t_span, t_del5p)
+                        || is_clean_germline_hom_del_hist(&tc.len_hist, ref_bp, ml, t_span, t_ref);
+                let excess_del3p = t_del3p > pon.p_del3p_p95 + 0.05
+                    && z_del3p >= 3.5
+                    && (t_del3p - pon.p_del3p_mean) >= 0.08;
+                let excess_del2_and_ref = t_del2 > pon.p_del2_mean + 3.5 * sd_del2 + 0.06
+                    && (t_del2 + t_del3p) > (pon.p_del2_mean + pon.p_del3p_mean + 0.12)
+                    && z_ref_drop >= 2.5;
+                let is_unstable = !private_germ
+                    && (excess_del3p || excess_del2_and_ref)
+                    && p_pon < 0.005;
+                (p_pon, is_unstable)
             } else {
-                ml
-            };
-            let in_germline_envelope = |b: usize| -> bool {
-                let near_p1 = (b <= l1 && l1 - b <= allow_down) || (b >= l1 && b - l1 <= ml);
-                if near_p1 {
-                    return true;
+                // PoN-free fallback: overdispersed Dirichlet-Multinomial LRT with tract-length
+                // concentration `alpha0(L)` (capping effective sample size `N_eff ~= 40–55` so
+                // 300x sub-geometric Illumina PCR stutter cannot blow up the LRT) plus an explicit
+                // diploid germline-offset prior (`d in {-2, -3, -4}`).
+                let alpha0 = if loc.motif_len <= 1 {
+                    (55.0 - 0.5 * (loc.repeat_bp.saturating_sub(10) as f64)).clamp(35.0, 55.0)
+                } else {
+                    50.0
+                };
+
+                // Unconstrained empirical alternative `H_alt` (Laplace-smoothed across 7 bins)
+                let mut q_alt = [0.0f64; 7];
+                for j in 0..7 {
+                    q_alt[j] = (k7[j] as f64 + 0.25) / (t_tot + 1.75);
                 }
-                if has_second_germline {
-                    let near_p2 = (b <= l2 && l2 - b <= ml) || (b >= l2 && b - l2 <= ml);
-                    if near_p2 {
-                        return true;
+                let ll_alt = dirichlet_multinomial_ll(&k7, t_tot, alpha0, &q_alt);
+
+                // Null 1 (`H0_stutter`): strictly monotonic sub-geometric PCR stutter profile
+                // anchored at `ref` (`w_j = r1^j * curv^(j*(j-1)/2)` for `j = 1..=5`, with
+                // `r_max(L) <= 0.88`, `curv <= 0.86`, `step5_ratio <= 0.40`, and `w[5] <= 0.65 * w[4]`
+                // so the collapsed `<= -5` bin stays realistic `q[6] <= 0.05` and strictly below
+                // `w[4]` while absorbing `300x-1000x` sub-geometric Illumina PCR stutter across
+                // `L in 10..=35 bp`).
+                let mut ll_stutter = f64::NEG_INFINITY;
+                let mut r_grid_buf = [0.0f64; 8];
+                let r_grid_len = if loc.motif_len <= 1 {
+                    let r_max =
+                        (0.72 + 0.015 * (loc.repeat_bp.saturating_sub(10) as f64)).min(0.88);
+                    let mut n = 0usize;
+                    for &r in &[0.08f64, 0.22, 0.40, 0.58, 0.74, 0.82, 0.88] {
+                        if r <= r_max + 1e-9 {
+                            r_grid_buf[n] = r;
+                            n += 1;
+                        }
+                    }
+                    if n == 0 || (r_grid_buf[n - 1] - r_max).abs() > 1e-6 {
+                        r_grid_buf[n] = r_max;
+                        n += 1;
+                    }
+                    n
+                } else {
+                    r_grid_buf[..4].copy_from_slice(&[0.05, 0.15, 0.30, 0.45]);
+                    4
+                };
+                for &q_exp in &[0.02f64, 0.06, 0.11] {
+                    let body = 1.0 - q_exp;
+                    for &r1 in &r_grid_buf[..r_grid_len] {
+                        for &curv in &[0.76f64, 0.82, 0.86] {
+                            let mut w = [0.0f64; 6];
+                            w[0] = 1.0;
+                            for (j, slot) in w.iter_mut().enumerate().skip(1) {
+                                let jf = j as f64;
+                                *slot = r1.powf(jf) * curv.powf(0.5 * jf * (jf - 1.0));
+                            }
+                            // Collapse tail `>= -5` monotonically as sub-geometric continuation
+                            // of step 5, never allowing `w[5]` to exceed `0.65 * w[4]`.
+                            let step5_ratio = (r1 * curv.powf(5.0)).min(0.40);
+                            w[5] = (w[5] / (1.0 - step5_ratio).max(0.60)).min(0.65 * w[4]);
+                            let wsum: f64 = w.iter().sum();
+                            let mut q = [0.0f64; 7];
+                            q[0] = q_exp;
+                            for j in 0..6 {
+                                q[j + 1] = body * w[j] / wsum;
+                            }
+                            let ll = dirichlet_multinomial_ll(&k7, t_tot, alpha0, &q);
+                            if ll > ll_stutter {
+                                ll_stutter = ll;
+                            }
+                        }
                     }
                 }
-                false
-            };
 
-            let mut far_reads = 0u32;
-            for &(b, c) in &bins {
-                if !in_germline_envelope(b) {
-                    far_reads += c;
-                }
-            }
-            let far_frac = far_reads as f64 / t_tot;
-            let env_reads = t_span.saturating_sub(far_reads);
-
-            // Background outside-envelope PCR slippage rate scaled by tract length and GC motif
-            let is_gc_hp = loc.motif_len <= 1 && matches!(loc.motif[0], b'G' | b'C');
-            let base_far = if loc.motif_len <= 1 {
-                let extra = 0.012 * (loc.repeat_bp.saturating_sub(12) as f64);
-                let gc_add = if is_gc_hp { 0.05 } else { 0.0 };
-                (0.03 + extra + gc_add).clamp(0.03, 0.22)
-            } else {
-                let copies = (loc.repeat_bp / loc.motif_len as u16).saturating_sub(5) as f64;
-                (0.02 + 0.008 * copies).clamp(0.02, 0.14)
-            };
-            let exp_env = (1.0 - base_far) * t_tot;
-            let exp_far = base_far * t_tot;
-            let obs_env = env_reads as f64;
-            let obs_far = far_reads as f64;
-            let chi2 = if obs_far > exp_far {
-                (obs_env - exp_env).powi(2) / exp_env.max(1.0)
-                    + (obs_far - exp_far).powi(2) / exp_far.max(1.0)
-            } else {
-                0.0
-            };
-            let p = chi2_sf(chi2, 1.0);
-            let min_far_frac = (base_far + 0.09).min(0.28);
-            let min_del: usize = if loc.repeat_bp <= 13 {
-                2
-            } else if loc.repeat_bp <= 22 {
-                3
-            } else {
-                4
-            };
-            let max_del_bin = ref_bp.saturating_sub(min_del);
-            let deep_del_reads: u32 = tc.len_hist[..=max_del_bin].iter().map(|&c| c as u32).sum();
-            let deep_del_frac = deep_del_reads as f64 / t_tot;
-            let polydisperse_slippage = (active_bins >= 3
-                && top3 >= 3
-                && third_frac >= 0.08
-                && far_reads >= 3
-                && far_frac >= min_far_frac
-                && entropy >= 1.25
-                && p < 0.005)
-                || (active_bins >= 4
-                    && top3 >= 3
-                    && third_frac >= 0.15
-                    && far_reads >= 5
-                    && far_frac >= 0.15
-                    && deep_del_reads >= 5
-                    && deep_del_frac >= 0.35
-                    && entropy >= 1.75);
-
-            // Clonal mononucleotide homopolymer contraction (Bethesda BAT25/BAT26/NR21/NR24 biology):
-            // MMR-deficient tumors (e.g. MLH1-loss HCT116) frequently exhibit clonal >=2 bp contractions
-            // on 10-13 bp homopolymers, >=3 bp contractions on 14-22 bp homopolymers, or >=4 bp
-            // contractions on 23-35 bp homopolymers (BAT-25/BAT-26).
-            // - For -2/-3/-4 bp shifts, require genuine reference-allele depletion (`ref_frac < 0.20`)
-            //   so germline heterozygous -2/-3/-4 bp alleles (`ref_frac ~ 0.35`) and heavy stutter stay MSS.
-            // - For deeper `>= 5 bp` contractions (`len <= ref_bp - 5`, hallmark of BAT-25/BAT-26 MSI-H),
-            //   neither germline -2/-3/-4 bp hets nor heavy polymerase stutter place >=35% of reads at
-            //   `<= ref_bp - 5`, so we retain sensitivity down to 40% tumor purity (`ref_frac <= 0.50`)
-            //   and heterozygous somatic contractions!
-            let ref_frac = ref_reads as f64 / t_tot;
-            let clonal_hp_contraction = if loc.motif_len <= 1 && (10..=35).contains(&loc.repeat_bp)
-            {
-                let modal_contracted = l1 <= max_del_bin;
-                let hom_depleted = deep_del_reads >= 5
-                    && non_ref_frac >= 0.50
-                    && ref_frac < 0.20
-                    && (deep_del_frac >= 0.55 || (modal_contracted && deep_del_frac >= 0.30));
-                let deep5_clonal = if ref_bp >= 15 {
-                    let deep5_reads: u32 = tc.len_hist[..=ref_bp - 5]
-                        .iter()
-                        .map(|&c| c as u32)
-                        .sum();
-                    let deep5_frac = deep5_reads as f64 / t_tot;
-                    deep5_reads >= 5
-                        && deep5_frac >= 0.35
-                        && ref_frac <= 0.50
-                        && non_ref_frac >= 0.50
+                // Null 2 (`H0_germ`): tight diploid germline-offset heterozygote prior
+                // combining WT (`ref`) with a single shifted germline allele at `-2, -3, -4`
+                // repeat units (`p_m2 <= 0.04` and stronger parsimony penalty so canonical
+                // multi-step somatic ladders at 30%-70% purity are not absorbed while genuine
+                // `-2..-4` germline hets across 30:70..70:30 remain MSS).
+                let germ_shapes: &[(f64, f64, f64, f64)] = if loc.motif_len <= 1 && loc.repeat_bp >= 20 {
+                    &[(0.72, 0.17, 0.09, 0.02), (0.64, 0.23, 0.09, 0.04)]
                 } else {
-                    false
+                    &[(0.74, 0.16, 0.08, 0.02), (0.66, 0.22, 0.09, 0.03)]
                 };
-                hom_depleted || deep5_clonal
-            } else {
-                false
-            };
+                let mut ll_germ = f64::NEG_INFINITY;
+                for d in 2..=4usize {
+                    let sh_bin = 1 + d; // 3 (-2), 4 (-3), 5 (-4)
+                    for &w_wt in &[0.35f64, 0.50, 0.65] {
+                        let w_sh = 1.0 - w_wt;
+                        for &(p_core, p_m1, p_p1, p_m2) in germ_shapes {
+                            let mut q = [0.002f64; 7];
+                            // WT allele centered at bin 1
+                            q[1] += w_wt * p_core;
+                            q[2] += w_wt * p_m1;
+                            q[0] += w_wt * p_p1;
+                            q[3] += w_wt * p_m2;
+                            // Shifted germline allele centered at `sh_bin`
+                            q[sh_bin] += w_sh * p_core;
+                            q[(sh_bin + 1).min(6)] += w_sh * p_m1;
+                            q[sh_bin - 1] += w_sh * p_p1;
+                            q[(sh_bin + 2).min(6)] += w_sh * p_m2;
+                            let qsum: f64 = q.iter().sum();
+                            for x in &mut q {
+                                *x /= qsum;
+                            }
+                            let ll = dirichlet_multinomial_ll(&k7, t_tot, alpha0, &q);
+                            if ll > ll_germ {
+                                ll_germ = ll;
+                            }
+                        }
+                    }
+                }
 
-            let p_out = if clonal_hp_contraction && p >= 0.005 {
-                1e-6
-            } else {
-                p
-            };
-            (p_out, polydisperse_slippage || clonal_hp_contraction)
+                // Compare unconstrained DM against best null (`H0_stutter` or germline-offset prior)
+                let log_prior_germ = -2.5f64;
+                let ll_null = ll_stutter.max(ll_germ + log_prior_germ);
+                let lrt = (2.0 * (ll_alt - ll_null)).max(0.0);
+                let p_dm = chi2_sf(lrt, 2.0);
+
+                // Compute entropy and active peak count for multi-step somatic slippage confirmation
+                let mut entropy = 0.0f64;
+                let active_min = (t_span / 16).max(2);
+                let mut active_bins = 0u32;
+                let mut modal_bin = ref_bp;
+                let mut modal_cnt = 0u32;
+                for (len_b, &c) in tc.len_hist.iter().enumerate() {
+                    if c > 0 {
+                        let cu = c as u32;
+                        let pr = cu as f64 / t_tot;
+                        entropy -= pr * pr.log2();
+                        if cu >= active_min {
+                            active_bins += 1;
+                        }
+                        if cu > modal_cnt {
+                            modal_cnt = cu;
+                            modal_bin = len_b;
+                        }
+                    }
+                }
+                let min_del: usize = if loc.repeat_bp <= 13 {
+                    2
+                } else if loc.repeat_bp <= 22 {
+                    3
+                } else {
+                    4
+                };
+                let max_del_bin = ref_bp.saturating_sub(min_del);
+                let deep_del_reads: u32 =
+                    tc.len_hist[..=max_del_bin].iter().map(|&c| c as u32).sum();
+                let deep_del_frac = deep_del_reads as f64 / t_tot;
+
+                let private_germ =
+                    is_private_germline_het_hist(&tc.len_hist, ref_bp, ml, t_span, t_del5p)
+                        || is_clean_germline_hom_del_hist(&tc.len_hist, ref_bp, ml, t_span, t_ref);
+                let deep5_clonal = loc.motif_len <= 1
+                    && (15..=35).contains(&loc.repeat_bp)
+                    && k7[6] >= 5
+                    && t_del5p >= 0.35
+                    && t_ref <= 0.50
+                    && non_ref_frac >= 0.50;
+                let hom_depleted = loc.motif_len <= 1
+                    && (10..=35).contains(&loc.repeat_bp)
+                    && deep_del_reads >= 5
+                    && non_ref_frac >= 0.50
+                    && t_ref < 0.20
+                    && (deep_del_frac >= 0.55 || (modal_bin <= max_del_bin && deep_del_frac >= 0.30));
+                let multi_step_slippage = active_bins >= 3
+                    && !private_germ
+                    && (k7[3] + k7[4] + k7[5] + k7[6]) >= 5
+                    && (t_del2 + t_del3p) >= 0.25
+                    && entropy >= 1.25;
+
+                let is_unstable = p_dm < 0.005
+                    && !private_germ
+                    && (deep5_clonal || hom_depleted || multi_step_slippage);
+                (p_dm, is_unstable)
+            }
         };
 
         let motif_s: String = loc
@@ -1426,17 +1980,42 @@ mod tests {
         let rep_msi = compute_msi(&idx, &msi_h, None, 15);
         assert_eq!(rep_msi.status, "MSI_High", "True multi-allele slippage must be MSI_High, got {:?}", rep_msi);
 
-        // 3. Clonal MSI-High tumor with >=3 bp mononucleotide contraction (e.g. MLH1-loss HCT116) -> MSI_High!
+        // 3a. Clonal MSI-High tumor with deep <= -5 bp mononucleotide contraction OR broadened
+        //     multi-step somatic ladder (e.g. MLH1-loss HCT116) -> MSI_High!
         let mut msi_clonal = vec![MsiLocusCounts::default(); n_loci];
         for (c, loc) in msi_clonal.iter_mut().zip(idx.msi_loci()) {
+            let rbp = (loc.repeat_bp as usize).min(64);
+            c.len_hist[rbp.saturating_sub(5)] = 32;
+            c.len_hist[rbp.saturating_sub(6)] = 12;
+            c.len_hist[rbp.saturating_sub(4)] = 6;
+            c.total_spanning = 50;
+        }
+        let rep_clonal = compute_msi(&idx, &msi_clonal, None, 15);
+        assert_eq!(rep_clonal.status, "MSI_High", "Deep clonal mononucleotide contraction must be MSI_High, got {:?}", rep_clonal);
+
+        let mut msi_broad_clonal = vec![MsiLocusCounts::default(); n_loci];
+        for (c, loc) in msi_broad_clonal.iter_mut().zip(idx.msi_loci()) {
+            let rbp = (loc.repeat_bp as usize).min(64);
+            c.len_hist[rbp.saturating_sub(3)] = 20;
+            c.len_hist[rbp.saturating_sub(4)] = 18;
+            c.len_hist[rbp.saturating_sub(5)] = 8;
+            c.len_hist[rbp.saturating_sub(2)] = 4;
+            c.total_spanning = 50;
+        }
+        let rep_broad = compute_msi(&idx, &msi_broad_clonal, None, 15);
+        assert_eq!(rep_broad.status, "MSI_High", "Broadened clonal somatic ladder must be MSI_High, got {:?}", rep_broad);
+
+        // 3b. Clean unimodal homozygous germline -3 bp deletion -> MSS (P2-SF-P1-4)!
+        let mut germ_hom3 = vec![MsiLocusCounts::default(); n_loci];
+        for (c, loc) in germ_hom3.iter_mut().zip(idx.msi_loci()) {
             let rbp = (loc.repeat_bp as usize).min(64);
             c.len_hist[rbp.saturating_sub(3)] = 32;
             c.len_hist[rbp.saturating_sub(4)] = 12;
             c.len_hist[rbp.saturating_sub(2)] = 6;
             c.total_spanning = 50;
         }
-        let rep_clonal = compute_msi(&idx, &msi_clonal, None, 15);
-        assert_eq!(rep_clonal.status, "MSI_High", "Clonal mononucleotide contraction must be MSI_High, got {:?}", rep_clonal);
+        let rep_germ_hom3 = compute_msi(&idx, &germ_hom3, None, 15);
+        assert_eq!(rep_germ_hom3.status, "MSS", "Clean unimodal homozygous germline -3bp deletion must be MSS, got {:?}", rep_germ_hom3);
 
         // 4. Paired MSS tumor with LOH collapse of germline het STRs (normal: 18+16, tumor: 18 only) -> MSS!
         let mut loh_tum = vec![MsiLocusCounts::default(); n_loci];
@@ -2017,6 +2596,563 @@ mod tests {
         assert_eq!(
             tmb_rep.pass_somatic_total, 0,
             "R2-P2-1: site with dense depth 18 < 20 must be excluded from TMB numerator"
+        );
+    }
+
+    #[test]
+    fn test_phase2_msi_pon_and_dirichlet_multinomial_fallback() {
+        use crate::sann::{build_gann_from_files, write_msi_pon_tsv_gz, BuildDbConfig, MmapAnn};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Build an index spanning homopolymer tract lengths 10, 14, 18, 22, 25, 30 bp (6 loci each)
+        let mk_hp_idx = |hp_len: u16, tag: &str| -> MmapIndex {
+            let mut s: Vec<u8> = (0..6000)
+                .map(|i| b"CGTC"[(i * 7 + hp_len as usize) & 3])
+                .collect();
+            let mut targs = Vec::new();
+            for m in 0..6u32 {
+                let st = 300 + m * 700;
+                let hp = (st + 150) as usize;
+                s[hp - 1] = b'C';
+                s[hp..hp + hp_len as usize].fill(b'A');
+                s[hp + hp_len as usize] = b'G';
+                targs.push(TargetIntervalInput {
+                    chrom: "chr1".into(),
+                    start_1based: st,
+                    end_1based: st + 400,
+                    gene_name: format!("HP{hp_len}_{m}"),
+                });
+            }
+            let p = dir.path().join(format!("p2_msi_{tag}_{hp_len}.sidx"));
+            build_index_from_memory(
+                &[("chr1".into(), s)],
+                &targs,
+                &p,
+                &IndexBuildConfig {
+                    minimizer_k: 17,
+                    target_pad_bp: 50,
+                    enable_decoys: false,
+                    ..IndexBuildConfig::default()
+                },
+            )
+            .unwrap();
+            MmapIndex::open(&p).unwrap()
+        };
+
+        // 1. Realistic sub-geometric Illumina PCR stutter at 300x (`0.88 -> 0.56` step decay)
+        //    across tract lengths 10..30 bp -> 0% false MSI-H in BOTH PoN-free DM and PoN-guided!
+        for &hp_len in &[10u16, 14, 18, 22, 25, 30] {
+            let idx = mk_hp_idx(hp_len, "stutter");
+            let l = hp_len as usize;
+            let mut h = [0u16; 65];
+            // Step decay 0.88 -> 0.77 -> 0.76 -> 0.69 -> 0.56 (300x depth)
+            h[l] = 75;
+            h[l - 1] = 66;
+            h[l - 2] = 51;
+            h[l - 3] = 39;
+            h[l - 4] = 27;
+            h[l - 5] = 15;
+            h[l + 1] = 18;
+            h[l + 2] = 9;
+            let sample = vec![MsiLocusCounts { len_hist: h, total_spanning: 300 }; idx.msi_loci().len()];
+
+            // PoN-free Dirichlet-Multinomial fallback
+            let rep_free = compute_msi(&idx, &sample, None, 15);
+            assert_eq!(
+                rep_free.unstable_loci, 0,
+                "PoN-free DM must call 0 unstable on 300x sub-geometric stutter at hp={hp_len}bp, got {:?}",
+                rep_free
+            );
+            assert_eq!(rep_free.status, "MSS");
+
+            // PoN-guided mode built from 12 normals with this empirical stutter distribution
+            let normals = vec![sample.clone(); 12];
+            let entries = build_msi_pon_from_histograms(&idx, &normals, 20, 10);
+            assert_eq!(entries.len(), 6);
+            assert!(entries.iter().all(|e| e.germline_poly_rate < 0.01));
+            let pon_tbl = MsiPonTable::from_entries(entries);
+            let rep_pon = compute_msi_with_pon(&idx, &sample, None, Some(&pon_tbl), None, 15);
+            assert_eq!(rep_pon.unstable_loci, 0, "PoN-guided must call 0 unstable on 300x stutter at hp={hp_len}bp");
+            assert_eq!(rep_pon.status, "MSS");
+        }
+
+        // 2. Germline het -3bp and -4bp negative controls -> rejected in BOTH PoN-free and PoN-guided!
+        let idx25 = mk_hp_idx(25, "bat25");
+        for &shift in &[3usize, 4] {
+            let mut h = [0u16; 65];
+            h[25] = 35;
+            h[24] = 10;
+            h[26] = 5;
+            h[25 - shift] += 35;
+            h[25 - shift - 1] += 10;
+            h[25 - shift + 1] += 5;
+            let germ_sample = vec![MsiLocusCounts { len_hist: h, total_spanning: 100 }; 6];
+
+            // PoN-free germline-offset prior
+            let rep_free = compute_msi(&idx25, &germ_sample, None, 15);
+            assert_eq!(rep_free.unstable_loci, 0, "PoN-free DM must reject germline het -{shift}bp");
+
+            // PoN-guided with clean normal PoN (private <5% germline het guard!)
+            let mut clean_h = [0u16; 65];
+            clean_h[25] = 72;
+            clean_h[24] = 18;
+            clean_h[23] = 6;
+            clean_h[26] = 4;
+            let clean_norm = vec![MsiLocusCounts { len_hist: clean_h, total_spanning: 100 }; 6];
+            let clean_pon = MsiPonTable::from_entries(build_msi_pon_from_histograms(
+                &idx25,
+                &vec![clean_norm.clone(); 12],
+                20,
+                10,
+            ));
+            let rep_priv = compute_msi_with_pon(&idx25, &germ_sample, None, Some(&clean_pon), None, 15);
+            assert_eq!(rep_priv.unstable_loci, 0, "PoN-guided must reject private germline het -{shift}bp");
+
+            // PoN-guided with polymorphic normal PoN (2/12 = 16.7% >= 5% carriers -> locus masked!)
+            let mut poly_normals = vec![clean_norm; 10];
+            poly_normals.push(germ_sample.clone());
+            poly_normals.push(germ_sample.clone());
+            let poly_entries = build_msi_pon_from_histograms(&idx25, &poly_normals, 20, 10);
+            assert!(poly_entries.iter().all(|e| e.germline_poly_rate >= 0.15));
+            let poly_pon = MsiPonTable::from_entries(poly_entries);
+            let rep_masked = compute_msi_with_pon(&idx25, &germ_sample, None, Some(&poly_pon), None, 15);
+            assert_eq!(rep_masked.evaluated_loci, 0, "Polymorphic loci (>=5% carriers) must be masked by PoN");
+        }
+
+        // 3. MSI-H positive controls across 20%..80% purity:
+        //    - PoN-free DM calls MSI-H at 40%..80% purity with genuinely calibrated DM p-values (NOT hardcoded 1e-6!)
+        //    - PoN-guided boosts low-purity 20%..30% sensitivity to MSI-H!
+        let mut clean_h = [0u16; 65];
+        clean_h[25] = 72;
+        clean_h[24] = 18;
+        clean_h[23] = 5;
+        clean_h[22] = 2;
+        clean_h[26] = 3;
+        let clean_normals = vec![vec![MsiLocusCounts { len_hist: clean_h, total_spanning: 100 }; 6]; 15];
+        let pon_entries = build_msi_pon_from_histograms(&idx25, &clean_normals, 20, 10);
+        let pon_gz = dir.path().join("bat25.msipon.tsv.gz");
+        write_msi_pon_tsv_gz(&pon_gz, &pon_entries).unwrap();
+        let pon_tbl = MsiPonTable::from_tsv(&pon_gz).unwrap();
+
+        let mk_bat25_purity = |pur: f64| -> Vec<MsiLocusCounts> {
+            let mut h = [0u16; 65];
+            let n_t = (100.0 * pur).round() as u16;
+            let n_n = 100 - n_t;
+            h[20] = (n_t as f64 * 0.80).round() as u16;
+            h[19] = (n_t as f64 * 0.15).round() as u16;
+            h[21] = n_t.saturating_sub(h[20] + h[19]);
+            h[25] = (n_n as f64 * 0.72).round() as u16;
+            h[24] = (n_n as f64 * 0.18).round() as u16;
+            h[23] = (n_n as f64 * 0.05).round() as u16;
+            h[22] = (n_n as f64 * 0.02).round() as u16;
+            h[26] = n_n.saturating_sub(h[25] + h[24] + h[23] + h[22]);
+            vec![MsiLocusCounts { len_hist: h, total_spanning: 100 }; 6]
+        };
+
+        for &pur in &[0.40f64, 0.60, 0.80] {
+            let tum = mk_bat25_purity(pur);
+            let rep_free = compute_msi(&idx25, &tum, None, 15);
+            assert_eq!(rep_free.status, "MSI_High", "PoN-free DM BAT-25 @ purity={pur:.2} must be MSI_High");
+            assert_eq!(rep_free.unstable_loci, 6);
+            // Verify p-value is genuinely computed from DM LRT (not hardcoded 1e-6!)
+            assert!((rep_free.loci[0].p_value - 1e-6).abs() > 1e-9);
+            assert!(rep_free.loci[0].p_value < 0.005);
+        }
+        // Low-purity 20% and 30%: PoN-guided cleanly rescues MSI-H!
+        for &pur in &[0.20f64, 0.30] {
+            let tum = mk_bat25_purity(pur);
+            let rep_pon = compute_msi_with_pon(&idx25, &tum, None, Some(&pon_tbl), None, 15);
+            assert_eq!(rep_pon.status, "MSI_High", "PoN-guided must rescue BAT-25 @ purity={pur:.2}, got {:?}", rep_pon);
+            assert_eq!(rep_pon.unstable_loci, 6);
+        }
+
+        // 4. Embedded `.gann` SECTION_MSI_PON round-trip + standalone precedence test
+        let gann_p = dir.path().join("with_msi_pon.gann");
+        let stats = build_gann_from_files(
+            &gann_p,
+            &BuildDbConfig {
+                sidx_path: Some(dir.path().join("p2_msi_bat25_25.sidx")),
+                msi_pon_path: Some(pon_gz.clone()),
+                ..BuildDbConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.num_msi_pon_loci, 6);
+        let ann = MmapAnn::open(&gann_p).unwrap();
+        assert_eq!(ann.summary().num_msi_pon_loci, 6);
+        let tum20 = mk_bat25_purity(0.20);
+        let rep_gann = compute_msi_with_pon(&idx25, &tum20, None, None, Some(&ann), 15);
+        assert_eq!(rep_gann.status, "MSI_High", "Embedded .gann SECTION_MSI_PON must rescue 20% purity BAT-25");
+        assert_eq!(rep_gann.unstable_loci, 6);
+    }
+
+    #[test]
+    fn test_phase2_audit_msi_regressions_all_fixes() {
+        use crate::sann::{build_gann_from_files, write_msi_pon_tsv_gz, BuildDbConfig, MmapAnn};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mk_repeat_idx = |motif: &[u8], copies: usize, tag: &str| -> MmapIndex {
+            let rep_bp = motif.len() * copies;
+            let mut s: Vec<u8> = (0..6000)
+                .map(|i| b"CGTC"[(i * 11 + rep_bp + motif.len()) & 3])
+                .collect();
+            let mut targs = Vec::new();
+            for m in 0..6u32 {
+                let st = 300 + m * 700;
+                let hp = (st + 150) as usize;
+                // Choose flanking bases distinct from motif ends so tract length is exact
+                let flank_l = if motif[0] == b'G' { b'T' } else { b'G' };
+                let flank_r = if *motif.last().unwrap() == b'C' { b'T' } else { b'C' };
+                s[hp - 1] = flank_l;
+                for c in 0..copies {
+                    s[hp + c * motif.len()..hp + (c + 1) * motif.len()].copy_from_slice(motif);
+                }
+                s[hp + rep_bp] = flank_r;
+                targs.push(TargetIntervalInput {
+                    chrom: "chr1".into(),
+                    start_1based: st,
+                    end_1based: st + 400,
+                    gene_name: format!("{tag}_{m}"),
+                });
+            }
+            let p = dir.path().join(format!("p2a_{tag}.sidx"));
+            build_index_from_memory(
+                &[("chr1".into(), s)],
+                &targs,
+                &p,
+                &IndexBuildConfig {
+                    minimizer_k: 17,
+                    target_pad_bp: 50,
+                    enable_decoys: false,
+                    ..IndexBuildConfig::default()
+                },
+            )
+            .unwrap();
+            MmapIndex::open(&p).unwrap()
+        };
+
+        // 1. P2-SF-P0-1: 1000x sub-geometric MSS stutter across L in {10, 14, 18, 22, 25, 30, 35} -> 0/6 MSS
+        for &l in &[10usize, 14, 18, 22, 25, 30, 35] {
+            let idx = mk_repeat_idx(b"A", l, &format!("stut1000_{l}"));
+            let mut h = [0u16; 65];
+            h[l] = 250;
+            h[l - 1] = 220;
+            h[l - 2] = 170;
+            h[l - 3] = 130;
+            h[l - 4] = 90;
+            h[l - 5] = 50;
+            h[l + 1] = 60;
+            h[l + 2] = 30;
+            let sample = vec![MsiLocusCounts { len_hist: h, total_spanning: 1000 }; 6];
+            let rep = compute_msi(&idx, &sample, None, 15);
+            assert_eq!(
+                rep.unstable_loci, 0,
+                "P2-SF-P0-1: 1000x sub-geometric stutter at L={l}bp must be 0/6 MSS, got {:?}",
+                rep
+            );
+            assert_eq!(rep.status, "MSS");
+        }
+
+        // 2. P2-SF-P0-1: BAT25 MultiStep(-2..-6) 30%-70% purity -> 6/6 MSI_High in PoN-free DM & PoN
+        let idx25 = mk_repeat_idx(b"A", 25, "bat25_ms");
+        let mut norm25_h = [0u16; 65];
+        norm25_h[25] = 72;
+        norm25_h[24] = 18;
+        norm25_h[23] = 5;
+        norm25_h[22] = 2;
+        norm25_h[26] = 3;
+        let norm25 = vec![MsiLocusCounts { len_hist: norm25_h, total_spanning: 100 }; 6];
+        let pon25 = MsiPonTable::from_entries(build_msi_pon_from_histograms(
+            &idx25,
+            &vec![norm25; 12],
+            20,
+            10,
+        ));
+        for &pur in &[0.30f64, 0.40, 0.50, 0.60, 0.70] {
+            let nt = (100.0 * pur).round() as u16;
+            let nn = 100 - nt;
+            let mut h = [0u16; 65];
+            let n25 = (nn as f64 * 0.72).round() as u16;
+            let n24 = (nn as f64 * 0.18).round() as u16;
+            let n23 = (nn as f64 * 0.05).round() as u16;
+            let n22 = (nn as f64 * 0.02).round() as u16;
+            h[25] += n25;
+            h[24] += n24;
+            h[23] += n23;
+            h[22] += n22;
+            h[26] += nn.saturating_sub(n25 + n24 + n23 + n22);
+            let t23 = (nt as f64 * 0.15).round() as u16;
+            let t22 = (nt as f64 * 0.20).round() as u16;
+            let t21 = (nt as f64 * 0.25).round() as u16;
+            let t20 = (nt as f64 * 0.25).round() as u16;
+            h[23] += t23;
+            h[22] += t22;
+            h[21] += t21;
+            h[20] += t20;
+            h[19] += nt.saturating_sub(t23 + t22 + t21 + t20);
+            let tum = vec![MsiLocusCounts { len_hist: h, total_spanning: 100 }; 6];
+            let rep_dm = compute_msi(&idx25, &tum, None, 15);
+            assert_eq!(
+                rep_dm.unstable_loci, 6,
+                "P2-SF-P0-1: BAT25 MultiStep(-2..-6) @ purity={pur:.2} must be 6/6 MSI_High in PoN-free DM, got {:?}",
+                rep_dm
+            );
+            let rep_pon = compute_msi_with_pon(&idx25, &tum, None, Some(&pon25), None, 15);
+            assert_eq!(rep_pon.unstable_loci, 6);
+        }
+
+        // 3. P2-SF-P0-1: NR21 (21bp) -3/-4/-5 ladder across 30%-70% purity -> 6/6 MSI_High
+        let idx21 = mk_repeat_idx(b"A", 21, "nr21");
+        let mut norm21_h = [0u16; 65];
+        norm21_h[21] = 74;
+        norm21_h[20] = 17;
+        norm21_h[19] = 5;
+        norm21_h[22] = 4;
+        let pon21 = MsiPonTable::from_entries(build_msi_pon_from_histograms(
+            &idx21,
+            &vec![vec![MsiLocusCounts { len_hist: norm21_h, total_spanning: 100 }; 6]; 12],
+            20,
+            10,
+        ));
+        for &pur in &[0.30f64, 0.40, 0.50, 0.60, 0.70] {
+            let nt = (100.0 * pur).round() as u16;
+            let nn = 100 - nt;
+            let mut h = [0u16; 65];
+            let n21 = (nn as f64 * 0.74).round() as u16;
+            let n20 = (nn as f64 * 0.17).round() as u16;
+            let n19 = (nn as f64 * 0.05).round() as u16;
+            h[21] += n21;
+            h[20] += n20;
+            h[19] += n19;
+            h[22] += nn.saturating_sub(n21 + n20 + n19);
+            let t18 = (nt as f64 * 0.40).round() as u16;
+            let t17 = (nt as f64 * 0.35).round() as u16;
+            h[18] += t18;
+            h[17] += t17;
+            h[16] += nt.saturating_sub(t18 + t17);
+            let tum = vec![MsiLocusCounts { len_hist: h, total_spanning: 100 }; 6];
+            let rep_dm = compute_msi(&idx21, &tum, None, 15);
+            assert_eq!(
+                rep_dm.unstable_loci, 6,
+                "P2-SF-P0-1: NR21 -3/-4/-5 @ purity={pur:.2} must be 6/6 MSI_High in PoN-free DM, got {:?}",
+                rep_dm
+            );
+            let rep_pon = compute_msi_with_pon(&idx21, &tum, None, Some(&pon21), None, 15);
+            assert_eq!(rep_pon.unstable_loci, 6);
+        }
+
+        // 4. P2-SF-P1-1: HP18 ModLadder(-3/-4/-5 at 45%/40%/15%) monotonic 30%->55% sweep -> ALL 6/6 MSI_High!
+        let idx18 = mk_repeat_idx(b"A", 18, "hp18");
+        let mut norm18_h = [0u16; 65];
+        norm18_h[18] = 76;
+        norm18_h[17] = 16;
+        norm18_h[16] = 4;
+        norm18_h[19] = 4;
+        let pon18 = MsiPonTable::from_entries(build_msi_pon_from_histograms(
+            &idx18,
+            &vec![vec![MsiLocusCounts { len_hist: norm18_h, total_spanning: 100 }; 6]; 12],
+            20,
+            10,
+        ));
+        for &pur in &[0.30f64, 0.35, 0.40, 0.45, 0.50, 0.55] {
+            let nt = (150.0 * pur).round() as u16;
+            let nn = 150 - nt;
+            let mut h = [0u16; 65];
+            let n18 = (nn as f64 * 0.76).round() as u16;
+            let n17 = (nn as f64 * 0.16).round() as u16;
+            let n16 = (nn as f64 * 0.04).round() as u16;
+            h[18] += n18;
+            h[17] += n17;
+            h[16] += n16;
+            h[19] += nn.saturating_sub(n18 + n17 + n16);
+            let t15 = (nt as f64 * 0.45).round() as u16;
+            let t14 = (nt as f64 * 0.40).round() as u16;
+            h[15] += t15;
+            h[14] += t14;
+            h[13] += nt.saturating_sub(t15 + t14);
+            let tum = vec![MsiLocusCounts { len_hist: h, total_spanning: 150 }; 6];
+            let rep_dm = compute_msi(&idx18, &tum, None, 15);
+            assert_eq!(
+                rep_dm.unstable_loci, 6,
+                "P2-SF-P1-1: HP18 ModLadder @ purity={pur:.2} must be 6/6 MSI_High in PoN-free DM, got {:?}",
+                rep_dm
+            );
+            let rep_pon = compute_msi_with_pon(&idx18, &tum, None, Some(&pon18), None, 15);
+            assert_eq!(
+                rep_pon.unstable_loci, 6,
+                "P2-SF-P1-1: HP18 ModLadder @ purity={pur:.2} must be 6/6 MSI_High in PoN-guided, got {:?}",
+                rep_pon
+            );
+        }
+
+        // 5. P2-SF-P0-1 & P2-SF-P1-1: Germline hets -1..-4 bp (50:50, 40:60, 30:70) + 25bp wide-stutter -3bp het (10% at -5/-6) -> 0/6 MSS
+        for &d in &[1usize, 2, 3, 4] {
+            for &w_sh in &[0.50f64, 0.40, 0.30] {
+                let n_sh = (150.0 * w_sh).round() as u16;
+                let n_wt = 150 - n_sh;
+                let mut h = [0u16; 65];
+                let wt0 = (n_wt as f64 * 0.70).round() as u16;
+                let wt1 = (n_wt as f64 * 0.20).round() as u16;
+                h[25] += wt0;
+                h[24] += wt1;
+                h[26] += n_wt.saturating_sub(wt0 + wt1);
+                let sh0 = (n_sh as f64 * 0.70).round() as u16;
+                let sh1 = (n_sh as f64 * 0.20).round() as u16;
+                h[25 - d] += sh0;
+                h[25 - d - 1] += sh1;
+                h[25 - d + 1] += n_sh.saturating_sub(sh0 + sh1);
+                let s = vec![MsiLocusCounts { len_hist: h, total_spanning: 150 }; 6];
+                assert_eq!(
+                    compute_msi(&idx25, &s, None, 15).unstable_loci,
+                    0,
+                    "Germline het d=-{d} w_sh={w_sh:.2} must be 0/6 MSS in DM"
+                );
+                assert_eq!(
+                    compute_msi_with_pon(&idx25, &s, None, Some(&pon25), None, 15).unstable_loci,
+                    0,
+                    "Germline het d=-{d} w_sh={w_sh:.2} must be 0/6 MSS in PoN"
+                );
+            }
+        }
+        // 25bp wide-stutter germline -3bp het (10% total reads at -5/-6) -> 0/6 MSS in BOTH DM and PoN
+        let mut h_ws = [0u16; 65];
+        h_ws[25] = 25;
+        h_ws[24] = 11;
+        h_ws[23] = 11; // WT -2 (7) + shifted +1 (4)
+        h_ws[22] = 28; // shifted core (25) + WT -3 (3)
+        h_ws[21] = 11; // shifted -1
+        h_ws[20] = 7;  // shifted -2 (-5 from ref)
+        h_ws[19] = 3;  // shifted -3 (-6 from ref) -> 10% total at -5/-6!
+        h_ws[26] = 4;
+        let ws_sample = vec![MsiLocusCounts { len_hist: h_ws, total_spanning: 100 }; 6];
+        assert_eq!(
+            compute_msi(&idx25, &ws_sample, None, 15).unstable_loci,
+            0,
+            "P2-SF-P1-1: 25bp wide-stutter germline -3bp het must be 0/6 MSS in DM"
+        );
+        assert_eq!(
+            compute_msi_with_pon(&idx25, &ws_sample, None, Some(&pon25), None, 15).unstable_loci,
+            0,
+            "P2-SF-P1-1: 25bp wide-stutter germline -3bp het must be 0/6 MSS in PoN"
+        );
+
+        // 6. P2-SF-P1-2: (CA)12 (ml=2) and (CAG)8 (ml=3) normals with non-exact-multiple intermediate
+        //    bins scored against their own PoN MUST score 0/6 MSS!
+        for &(motif, copies, tag) in &[(b"CA".as_slice(), 12usize, "ca12"), (b"CAG".as_slice(), 8usize, "cag8")] {
+            let idx_str = mk_repeat_idx(motif, copies, tag);
+            let ref_bp = motif.len() * copies;
+            assert_eq!(idx_str.msi_loci().len(), 6);
+            assert_eq!(idx_str.msi_loci()[0].motif_len as usize, motif.len());
+            let mut h = [0u16; 65];
+            h[ref_bp] = 52;
+            h[ref_bp - 1] = 12; // non-exact-multiple intermediate bin!
+            h[ref_bp - motif.len()] = 14;
+            h[ref_bp - motif.len() - 1] = 8; // non-exact-multiple -> maps to -2 in collapse_msi_rel7!
+            h[ref_bp - 2 * motif.len() - 1] = 10; // non-exact-multiple -> maps to -3 in collapse_msi_rel7!
+            h[ref_bp + 1] = 4;
+            let norm_str = vec![MsiLocusCounts { len_hist: h, total_spanning: 100 }; 6];
+            let pon_str = MsiPonTable::from_entries(build_msi_pon_from_histograms(
+                &idx_str,
+                &vec![norm_str.clone(); 12],
+                20,
+                10,
+            ));
+            let rep_self = compute_msi_with_pon(&idx_str, &norm_str, None, Some(&pon_str), None, 15);
+            assert_eq!(
+                rep_self.unstable_loci, 0,
+                "P2-SF-P1-2: {tag} normal scored against its own PoN must be 0/6 MSS, got {:?}",
+                rep_self
+            );
+            assert_eq!(rep_self.status, "MSS");
+        }
+
+        // 7. P2-SF-P1-4: Clean unimodal homozygous germline -2/-3/-4 bp deletions across L in {15, 22, 25, 30} -> 0/6 MSS
+        //    in BOTH PoN-free DM and PoN-guided, while deep <= -5 bp clonal contractions stay 6/6 MSI_High!
+        for &l in &[15usize, 22, 25, 30] {
+            let idx_l = mk_repeat_idx(b"A", l, &format!("ghom_{l}"));
+            let mut nh = [0u16; 65];
+            nh[l] = 74;
+            nh[l - 1] = 17;
+            nh[l - 2] = 5;
+            nh[l + 1] = 4;
+            let pon_l = MsiPonTable::from_entries(build_msi_pon_from_histograms(
+                &idx_l,
+                &vec![vec![MsiLocusCounts { len_hist: nh, total_spanning: 100 }; 6]; 12],
+                20,
+                10,
+            ));
+            for &d in &[2usize, 3, 4] {
+                let mut h = [0u16; 65];
+                h[l - d] = 66;
+                h[l - d - 1] = 20;
+                h[l - d - 2] = 6;
+                h[l - d + 1] = 8;
+                let ghom = vec![MsiLocusCounts { len_hist: h, total_spanning: 100 }; 6];
+                assert_eq!(
+                    compute_msi(&idx_l, &ghom, None, 15).unstable_loci,
+                    0,
+                    "P2-SF-P1-4: GermHOM -{d}bp at L={l}bp must be 0/6 MSS in DM"
+                );
+                assert_eq!(
+                    compute_msi_with_pon(&idx_l, &ghom, None, Some(&pon_l), None, 15).unstable_loci,
+                    0,
+                    "P2-SF-P1-4: GermHOM -{d}bp at L={l}bp must be 0/6 MSS in PoN"
+                );
+            }
+            // Deep <= -5 bp clonal contraction stays 6/6 MSI_High!
+            let mut h5 = [0u16; 65];
+            h5[l - 5] = 68;
+            h5[l - 6] = 20;
+            h5[l - 4] = 12;
+            let clonal5 = vec![MsiLocusCounts { len_hist: h5, total_spanning: 100 }; 6];
+            assert_eq!(compute_msi(&idx_l, &clonal5, None, 15).unstable_loci, 6);
+            assert_eq!(compute_msi_with_pon(&idx_l, &clonal5, None, Some(&pon_l), None, 15).unstable_loci, 6);
+        }
+
+        // 8. P2-SF-P2-1: Sparse standalone `--msi-pon` (n_normals=3 < 5) must NOT shadow valid
+        //    `.gann` SECTION_MSI_PON (n_normals=12 >= 5), preserving polymorphic locus masking!
+        let mut germ_poly_h = [0u16; 65];
+        germ_poly_h[25] = 35;
+        germ_poly_h[24] = 10;
+        germ_poly_h[26] = 5;
+        germ_poly_h[22] = 35;
+        germ_poly_h[21] = 10;
+        germ_poly_h[23] = 5;
+        let germ_poly_s = vec![MsiLocusCounts { len_hist: germ_poly_h, total_spanning: 100 }; 6];
+        let mut poly_cohorts = vec![vec![MsiLocusCounts { len_hist: norm25_h, total_spanning: 100 }; 6]; 10];
+        poly_cohorts.push(germ_poly_s.clone());
+        poly_cohorts.push(germ_poly_s.clone()); // 2/12 = 16.7% >= 5% germline_poly_rate!
+        let gann_entries = build_msi_pon_from_histograms(&idx25, &poly_cohorts, 20, 10);
+        let gann_pon_gz = dir.path().join("gann_poly.msipon.tsv.gz");
+        write_msi_pon_tsv_gz(&gann_pon_gz, &gann_entries).unwrap();
+        let gann_p = dir.path().join("poly_fallback.gann");
+        build_gann_from_files(
+            &gann_p,
+            &BuildDbConfig {
+                sidx_path: Some(dir.path().join("p2a_bat25_ms.sidx")),
+                msi_pon_path: Some(gann_pon_gz),
+                ..BuildDbConfig::default()
+            },
+        )
+        .unwrap();
+        let ann_poly = MmapAnn::open(&gann_p).unwrap();
+
+        // Build a sparse standalone PoN with only 3 clean normals (`n_normals = 3 < 5`)
+        let sparse_entries = build_msi_pon_from_histograms(
+            &idx25,
+            &vec![vec![MsiLocusCounts { len_hist: norm25_h, total_spanning: 100 }; 6]; 3],
+            20,
+            3,
+        );
+        assert!(sparse_entries.iter().all(|e| e.n_normals == 3));
+        let sparse_pon = MsiPonTable::from_entries(sparse_entries);
+        // When both sparse `--msi-pon` (n=3) and valid `.gann` (n=12, germline_poly_rate=0.167) are
+        // provided, fallback to `.gann` MUST mask all 6 polymorphic loci (`evaluated_loci == 0`)!
+        let rep_fb = compute_msi_with_pon(&idx25, &germ_poly_s, None, Some(&sparse_pon), Some(&ann_poly), 15);
+        assert_eq!(
+            rep_fb.evaluated_loci, 0,
+            "P2-SF-P2-1: sparse standalone --msi-pon (n=3 < 5) must fall back to .gann's valid PoN entry, got {:?}",
+            rep_fb
         );
     }
 }

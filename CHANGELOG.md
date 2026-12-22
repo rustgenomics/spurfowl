@@ -2,6 +2,21 @@
 
 All notable changes to Spurfowl are documented in this file.
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **True MSIsensor-pro MSI Panel-of-Normals (`SECTION_MSI_PON` & standalone `--msi-pon`):**
+  - Dual-path per-locus normal MSI PoN loading in `spurfowl profile` (`--msi-pon <file.msipon.tsv[.gz]>` taking precedence over embedded `.gann` `SECTION_MSI_PON`, with independent `n_normals >= 5` fallback to `.gann`), cross-ancestry germline polymorphism masking (`Germline_Poly_Rate >= 5%`), and unified `collapse_msi_rel7` projection across mono-, di-, and trinucleotide repeats (`0/390 = 0.00%` FP on PoN-covered loci in live 1000G Phase 3 PCR+ WES validation).
+  - New `spurfowl build-msi-pon` subcommand (with manifest-relative path resolution and canonicalized `.sprof` deduplication), `spurfowl build-db --msi-pon` for embedding `SECTION_MSI_PON` into `.gann v1`, and `MSI PoN Loci` reporting in `spurfowl inspect-db`.
+  - Reproducible zero-disk 1000 Genomes Phase 3 PCR+ WES MSI PoN builder (`scripts/build_1000g_msi_pon.sh`, streaming `sracha fastq --split interleaved -Z | spurfowl profile --interleaved -1 -`) and population BioProject guide (`scripts/1000g_wes_normals_guide.md`).
+- **Overdispersed Dirichlet-Multinomial PoN-Free MSI Fallback (`biomarkers.rs`):**
+  - Closed-form 7-bin Dirichlet-Multinomial LRT (`N_eff ≈ 35–55`) comparing unconstrained length histograms against strictly monotonic sub-geometric PCR stutter (`H0_stutter`, absorbing `300×–1000×` stutter across `10..=35 bp`) and diploid germline-offset priors (`H0_germ`), plus unimodal private germline het (with WT-calibrated `>= 20 bp` stutter tails) and homozygous `-2..-4 bp` germline deletion guards while recovering `30%–70%` purity multi-step somatic ladders (`BAT-25`, `NR-21`, `HP18`).
+
+### Changed
+- **Allele-Specific CNV Polish (`cnv.rs`):**
+  - Added smooth SNP-count shrinkage `n / (n + 10)` on segment `err_baf` (replacing the hard `>= 3` SNP cutoff) and replaced the discontinuous `psi >= 3.2` WGD prior step with a C¹ smoothstep ramp over `psi ∈ [2.95, 3.40]`.
+- **Synced `genomics-core`, `genomics-qc`, and `genomics-anno` from `0.4.4` to `0.4.5`** (adding optional `.gann` `SECTION_MSI_PON` support).
+
 ## [0.4.6] - 2026-12-21
 
 ### Fixed

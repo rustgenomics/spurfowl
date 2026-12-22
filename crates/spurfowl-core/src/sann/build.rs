@@ -34,6 +34,7 @@ pub struct BuildDbConfig {
     pub include_builtin_masks: bool,
     pub microbial_manifest_path: Option<PathBuf>,
     pub microbial_stride_shift: u8,
+    pub msi_pon_path: Option<PathBuf>,
 }
 
 impl Default for BuildDbConfig {
@@ -57,6 +58,7 @@ impl Default for BuildDbConfig {
             include_builtin_masks: true,
             microbial_manifest_path: None,
             microbial_stride_shift: DEFAULT_MICROBIAL_STRIDE_SHIFT,
+            msi_pon_path: None,
         }
     }
 }
@@ -100,6 +102,7 @@ pub fn build_gann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         microbial_manifest_path: cfg.microbial_manifest_path.clone(),
         microbial_k: DEFAULT_MICROBIAL_K,
         microbial_stride_shift: cfg.microbial_stride_shift,
+        msi_pon_path: cfg.msi_pon_path.clone(),
         require_fasta_for_microbial: true,
         extra_chroms,
         extra_splice_flanks: Vec::new(),

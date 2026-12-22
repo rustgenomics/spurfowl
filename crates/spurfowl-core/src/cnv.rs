@@ -1515,11 +1515,15 @@ fn estimate_purity_ploidy_with_rho(
                     let cn = (maj + min) as f64;
                     let exp_lr = ((alpha * cn + (1.0 - alpha) * 2.0).max(0.05) / denom).log2();
                     let err_lr = (seg.mean_log2r - exp_lr).powi(2);
-                    let err_baf = if seg.num_het_snps >= 3 {
+                    let err_baf = if seg.num_het_snps >= 1 {
                         let raw_baf = (alpha * (maj as f64) + (1.0 - alpha))
                             / (alpha * cn + (1.0 - alpha) * 2.0).max(0.1);
                         let exp_folded = expected_folded_baf(raw_baf, seg.mean_het_dp, baf_rho);
-                        5.0 * (seg.mean_baf - exp_folded).powi(2)
+                        // Smooth SNP-count shrinkage `n / (n + 10)` downweights sparse 1–3 SNP
+                        // segments cleanly relative to well-supported segments (no hard n>=3 cliff).
+                        let n_snps = seg.num_het_snps as f64;
+                        let snp_shrink = n_snps / (n_snps + 10.0);
+                        5.0 * snp_shrink * (seg.mean_baf - exp_folded).powi(2)
                     } else {
                         0.0
                     };
@@ -1567,21 +1571,23 @@ fn estimate_purity_ploidy_with_rho(
         }
     }
 
-    // Pass B: apply diploid parsimony regularization, relaxing it for tetraploid/WGD (`psi >= 3.2`)
-    // when a balanced `2:2`/`3:3` backbone (`>= 15%`) + strictly post-WGD states (`3:1`/`3:0`/`3:2`
-    // >= 8%) achieve a noise-invariant **additive** fit improvement (`best_non_wgd_fit - fit_loss
-    // >= 0.0025`) over the best non-WGD (`psi <= 3.1`) solution (`R3-P1-3`).
+    // Pass B: apply diploid parsimony regularization, smoothly relaxing it across the
+    // near-triploid / tetraploid transition (`psi in [2.95, 3.40]`, C¹ smoothstep — zero
+    // discontinuity at `psi == 3.2`) when a balanced `2:2`/`3:3` backbone (`>= 15%`) +
+    // strictly post-WGD states (`3:1`/`3:0`/`3:2` >= 8%) achieve a noise-invariant additive
+    // fit improvement (`best_non_wgd_fit - fit_loss >= 0.0025`) over the best non-WGD solution.
     let mut best_loss = f64::INFINITY;
     let mut best_purity = 1.0f64;
     let mut best_ploidy = 2.0f64;
     for ev in &evals {
-        let diploid_reg = if has_ref_baseline
-            && ev.psi >= 3.2
+        let wgd_fit_supported = has_ref_baseline
             && ev.wgd_bal_w >= 0.15
             && ev.wgd_odd_w >= 0.08
-            && (best_non_wgd_fit - ev.fit_loss) >= 0.0025
-        {
-            0.0010
+            && (best_non_wgd_fit - ev.fit_loss) >= 0.0025;
+        let diploid_reg = if wgd_fit_supported {
+            let t = ((ev.psi - 2.95) / 0.45).clamp(0.0, 1.0);
+            let s_psi = t * t * (3.0 - 2.0 * t); // C1 smoothstep: 0 at <=2.95, 1 at >=3.40
+            base_diploid_reg + s_psi * (0.0010 - base_diploid_reg)
         } else {
             base_diploid_reg
         };
@@ -2586,5 +2592,62 @@ mod tests {
             rep_hd25.estimated_purity,
             rep_hd25.estimated_ploidy
         );
+
+        // 7. Phase 2 CNV polish validation:
+        //    (a) Diploid+aneuploid (ploidy 2.0-2.4) negative controls stay diploid
+        let dip_aneu = [
+            (2, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 1), // 35% Gain21
+            (1, 0), (1, 0), (1, 0),                                 // 15% HemDel
+            (2, 0), (2, 0),                                         // 10% cnLOH
+            (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
+        ]; // true ploidy = 2.20
+        let norm_da = mk_cn20(&dip_aneu, 0.0, 100.0, 0.05, 0.015, true, 901);
+        let tum_da = mk_cn20(&dip_aneu, 0.65, 100.0, 0.08, 0.015, false, 902);
+        let pon_da = CnvPonBaseline::from_matched_normal(&idx20, &norm_da);
+        let rep_da = call_cnv_and_purity_full(&idx20, &tum_da, Some(&norm_da), Some(&pon_da), None, None);
+        assert!(
+            (rep_da.estimated_ploidy - 2.20).abs() <= 0.25 && (rep_da.estimated_purity - 0.65).abs() <= 0.10,
+            "Phase2 CNV: diploid+aneuploid (2.20) must stay diploid, got P={:.2} Pl={:.2}",
+            rep_da.estimated_purity, rep_da.estimated_ploidy
+        );
+
+        //    (b) WGD (4n) across 35%, 55%, 75%, 90% purity
+        for (wi, &pur) in [0.35f64, 0.55, 0.75, 0.90].iter().enumerate() {
+            let n_w = mk_cn20(&wgd_noisy_spec, 0.0, 100.0, 0.04, 0.015, true, 910 + wi as u64);
+            let t_w = mk_cn20(&wgd_noisy_spec, pur, 100.0, 0.08, 0.015, false, 920 + wi as u64);
+            let p_w = CnvPonBaseline::from_matched_normal(&idx20, &n_w);
+            let r_w = call_cnv_and_purity_full(&idx20, &t_w, Some(&n_w), Some(&p_w), None, None);
+            assert!(
+                (r_w.estimated_ploidy - 3.70).abs() <= 0.25 && (r_w.estimated_purity - pur).abs() <= 0.10,
+                "Phase2 CNV: WGD @ purity={pur:.2} must stay 4n, got P={:.2} Pl={:.2}",
+                r_w.estimated_purity, r_w.estimated_ploidy
+            );
+        }
+
+        //    (c) Low-purity (20%, 30%) recovery
+        for (li, &pur) in [0.20f64, 0.30].iter().enumerate() {
+            let n_l = mk_cn20(&dip_aneu, 0.0, 120.0, 0.04, 0.015, true, 930 + li as u64);
+            let t_l = mk_cn20(&dip_aneu, pur, 120.0, 0.07, 0.015, false, 940 + li as u64);
+            let p_l = CnvPonBaseline::from_matched_normal(&idx20, &n_l);
+            let r_l = call_cnv_and_purity_full(&idx20, &t_l, Some(&n_l), Some(&p_l), None, None);
+            assert!(
+                (r_l.estimated_purity - pur).abs() <= 0.10 && (r_l.estimated_ploidy - 2.20).abs() <= 0.30,
+                "Phase2 CNV: low-purity {pur:.2} recovery failed, got P={:.2} Pl={:.2}",
+                r_l.estimated_purity, r_l.estimated_ploidy
+            );
+        }
+
+        //    (d) Overdispersed normal sweep (rho = 0.015..0.060) -> 0% false WGD / 0% false cnLOH
+        for (ni, &rho) in [0.015f64, 0.025, 0.040, 0.060].iter().enumerate() {
+            let n_o = mk_norm(150.0, 0.06, rho, 0.02, 950 + ni as u64);
+            let t_o = mk_norm(150.0, 0.12, rho, 0.02, 960 + ni as u64);
+            let p_o = CnvPonBaseline::from_matched_normal(&idx20, &n_o);
+            for (mode, np) in [("Paired", Some(&n_o)), ("TO+PoN", None)] {
+                let r_o = call_cnv_and_purity_full(&idx20, &t_o, np, Some(&p_o), None, None);
+                let alt_t: usize = r_o.segments.iter().filter(|s| s.state != CnvState::Neutral).map(|s| s.num_targets).sum();
+                assert_eq!(alt_t, 0, "Phase2 CNV: {mode} normal rho={rho} had {alt_t} false CNVs");
+                assert!((r_o.estimated_ploidy - 2.0).abs() < 0.05, "Phase2 CNV: {mode} normal rho={rho} ploidy={:.2}", r_o.estimated_ploidy);
+            }
+        }
     }
 }

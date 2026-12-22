@@ -3,19 +3,19 @@
 //! `spurfowl-core`).
 
 pub use genomics_anno::ann::{
-    compute_sann_header_crc32 as compute_ann_header_crc32, pack_microbial_entry,
-    unpack_microbial_kmer, unpack_microbial_taxon, AnnDbKind, AnnFormat, AnnSectionEntry,
-    CellLineGenotype, CellLineRecord, FpSnpRecord, GannBuffers, GannChromRecord, GannHeader,
-    GannSectionTag, GnomadSnpRecord, HotspotRecord, LannBuffers, MaskedRegionKind,
-    MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord, SannBuffers,
-    SannChromRecord as AnnChromRecord, SannHeader as AnnHeader, SannSectionTag as AnnSectionTag,
-    StrRef, ANN_VERSION as SANN_VERSION, FLAG_HAS_CELL_LINES, FLAG_HAS_SECTION_CRC32, FP_FLAG_CHRX,
-    GANN_MAGIC, GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT,
-    HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_INDEL,
-    HOTSPOT_FLAG_TSG_NMD_RESCUE, LANN_MAGIC, MICROBIAL_TAXON_BITS, MICROBIAL_TAXON_MASK,
-    SANN_FLAG_HAS_MICROBIAL as FLAG_HAS_MICROBIAL, SANN_FLAG_HAS_PON as FLAG_HAS_PON, SANN_MAGIC,
-    SECTION_ALIGN, TAXON_SHARED_BACTERIA, TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
-    TAXON_SHARED_VIRUS,
+    compute_sann_header_crc32 as compute_ann_header_crc32, pack_microbial_entry, read_msi_pon_tsv,
+    unpack_microbial_kmer, unpack_microbial_taxon, write_msi_pon_tsv_gz, AnnDbKind, AnnFormat,
+    AnnSectionEntry, CellLineGenotype, CellLineRecord, FpSnpRecord, GannBuffers, GannChromRecord,
+    GannHeader, GannSectionTag, GnomadSnpRecord, HotspotRecord, LannBuffers, MaskedRegionKind,
+    MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, MsiPonEntry, MsiPonRecord,
+    PonSiteRecord, SannBuffers, SannChromRecord as AnnChromRecord, SannHeader as AnnHeader,
+    SannSectionTag as AnnSectionTag, StrRef, ANN_VERSION as SANN_VERSION, FLAG_HAS_CELL_LINES,
+    FLAG_HAS_MSI_PON, FLAG_HAS_SECTION_CRC32, FP_FLAG_CHRX, GANN_MAGIC, GNOMAD_FLAG_COMMON_BAF,
+    GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CLINVAR_PATH,
+    HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_INDEL, HOTSPOT_FLAG_TSG_NMD_RESCUE, LANN_MAGIC,
+    MICROBIAL_TAXON_BITS, MICROBIAL_TAXON_MASK, SANN_FLAG_HAS_MICROBIAL as FLAG_HAS_MICROBIAL,
+    SANN_FLAG_HAS_PON as FLAG_HAS_PON, SANN_MAGIC, SECTION_ALIGN, TAXON_SHARED_BACTERIA,
+    TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA, TAXON_SHARED_VIRUS,
 };
 
 use crate::error::{Result, SpurfowlError};

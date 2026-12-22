@@ -777,3 +777,234 @@ fn test_cli_build_db_gtf_subtracts_spliced_junction_kmers() {
     );
     assert!(kmers_no.len() > kmers_gtf.len());
 }
+
+#[test]
+fn test_cli_build_msi_pon_gann_section_profile_and_determinism() {
+    let dir = tempdir().unwrap();
+
+    // Build a 6-target index with 25-bp A-homopolymers (BAT-25-like)
+    let mut chr1 = Rng64::new(99001).random_dna(6000);
+    let mut bed = String::new();
+    let mut hp_starts = Vec::new();
+    for m in 0..6usize {
+        let s = 300 + m * 700;
+        let hp = s + 150;
+        chr1[hp - 1] = b'C';
+        chr1[hp..hp + 25].fill(b'A');
+        chr1[hp + 25] = b'G';
+        hp_starts.push(hp);
+        bed.push_str(&format!("chr1\t{}\t{}\tBAT25_{m}\n", s - 1, s + 399));
+    }
+    let fa_p = dir.path().join("ref.fa");
+    let bed_p = dir.path().join("targets.bed");
+    std::fs::write(&fa_p, format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap())).unwrap();
+    std::fs::write(&bed_p, &bed).unwrap();
+
+    let sidx_p = dir.path().join("msi.sidx");
+    let st_idx = Command::new(spurfowl_bin())
+        .args([
+            "-t", "2", "index",
+            "--fasta", fa_p.to_str().unwrap(),
+            "--bed", bed_p.to_str().unwrap(),
+            "--no-decoys",
+            "-o", sidx_p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_idx.status.success(), "index failed: {}", String::from_utf8_lossy(&st_idx.stderr));
+
+    // Helper to synthesize clean normal reads or 25%-purity BAT-25 -5bp contracted tumor reads
+    let write_reads = |r1p: &std::path::Path, r2p: &std::path::Path, frac_del5: f64| {
+        let mut w1 = BufWriter::new(File::create(r1p).unwrap());
+        let mut w2 = BufWriter::new(File::create(r2p).unwrap());
+        let q = "I".repeat(120);
+        let mut rid = 0u64;
+        for &hp in &hp_starts {
+            let mut del5_seq = Vec::new();
+            del5_seq.extend_from_slice(&chr1[..hp]);
+            del5_seq.extend_from_slice(&chr1[hp + 5..]);
+            for k in 0..40usize {
+                let is_del = (k as f64 / 40.0) < frac_del5;
+                let src = if is_del { &del5_seq } else { &chr1 };
+                let p = hp - 60 + (k % 20) * 2;
+                let s1 = &src[p..p + 120];
+                let s2 = revcomp(&src[p + 10..p + 130]);
+                writeln!(w1, "@r{rid}/1\n{}\n+\n{q}", std::str::from_utf8(s1).unwrap()).unwrap();
+                writeln!(w2, "@r{rid}/2\n{}\n+\n{q}", std::str::from_utf8(&s2).unwrap()).unwrap();
+                rid += 1;
+            }
+        }
+    };
+
+    // Emit 6 normal .sprof checkpoints
+    let n_r1 = dir.path().join("norm_1.fq");
+    let n_r2 = dir.path().join("norm_2.fq");
+    write_reads(&n_r1, &n_r2, 0.0);
+    let mut sprof_args: Vec<String> = Vec::new();
+    for ni in 0..6usize {
+        let sp = dir.path().join(format!("norm_{ni}.sprof"));
+        let st = Command::new(spurfowl_bin())
+            .args([
+                "-t", "2", "profile",
+                "-x", sidx_p.to_str().unwrap(),
+                "-1", n_r1.to_str().unwrap(),
+                "-2", n_r2.to_str().unwrap(),
+                "--no-dedup", "--no-adapter-trim", "--no-qc",
+                "--emit-profile", sp.to_str().unwrap(),
+                "-o", dir.path().join(format!("n_out_{ni}/N")).to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "normal profile failed: {}", String::from_utf8_lossy(&st.stderr));
+        sprof_args.push(sp.to_str().unwrap().to_owned());
+    }
+
+    // 1. Run `spurfowl build-msi-pon` -> .msipon.tsv.gz
+    let pon_prefix = dir.path().join("panel_pon");
+    let mut cmd = Command::new(spurfowl_bin());
+    cmd.args([
+        "build-msi-pon",
+        "-x", sidx_p.to_str().unwrap(),
+        "--min-dp", "20",
+        "--min-normals", "5",
+        "-o", pon_prefix.to_str().unwrap(),
+        "--inputs",
+    ]);
+    cmd.args(&sprof_args);
+    let st_pon = cmd.output().unwrap();
+    assert!(st_pon.status.success(), "build-msi-pon failed: {}", String::from_utf8_lossy(&st_pon.stderr));
+    let pon_gz = dir.path().join("panel_pon.msipon.tsv.gz");
+    assert!(pon_gz.exists(), "expected panel_pon.msipon.tsv.gz");
+
+    // 2. Embed into .gann via `build-db --msi-pon` and verify via `inspect-db --verify-crc`
+    let gann_p = dir.path().join("panel.gann");
+    let st_db = Command::new(spurfowl_bin())
+        .args([
+            "build-db",
+            "-x", sidx_p.to_str().unwrap(),
+            "--msi-pon", pon_gz.to_str().unwrap(),
+            "-o", gann_p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_db.status.success(), "build-db --msi-pon failed: {}", String::from_utf8_lossy(&st_db.stderr));
+    let st_insp = Command::new(spurfowl_bin())
+        .args(["inspect-db", "-d", gann_p.to_str().unwrap(), "--verify-crc"])
+        .output()
+        .unwrap();
+    assert!(st_insp.status.success(), "inspect-db failed: {}", String::from_utf8_lossy(&st_insp.stderr));
+    let insp_stdout = String::from_utf8_lossy(&st_insp.stdout);
+    assert!(insp_stdout.contains("MSI PoN Loci:    6"), "Expected MSI PoN Loci: 6 in inspect-db:\n{insp_stdout}");
+
+    // 3. Profile a 25%-purity BAT-25 -5bp contracted tumor with standalone `--msi-pon` across -t 1, 4, 8
+    let t_r1 = dir.path().join("tum25_1.fq");
+    let t_r2 = dir.path().join("tum25_2.fq");
+    write_reads(&t_r1, &t_r2, 0.25);
+    for t in [1usize, 4, 8] {
+        let st_t = Command::new(spurfowl_bin())
+            .args([
+                "-t", &t.to_string(), "profile",
+                "-x", sidx_p.to_str().unwrap(),
+                "--msi-pon", pon_gz.to_str().unwrap(),
+                "--mode", "somatic",
+                "--no-dedup", "--no-adapter-trim", "--no-qc",
+                "-1", t_r1.to_str().unwrap(),
+                "-2", t_r2.to_str().unwrap(),
+                "-o", dir.path().join(format!("tum_t{t}/T")).to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st_t.status.success(), "profile --msi-pon -t {t} failed: {}", String::from_utf8_lossy(&st_t.stderr));
+    }
+    let msi_t1 = std::fs::read_to_string(dir.path().join("tum_t1/T.msi.tsv")).unwrap();
+    let msi_t4 = std::fs::read_to_string(dir.path().join("tum_t4/T.msi.tsv")).unwrap();
+    let msi_t8 = std::fs::read_to_string(dir.path().join("tum_t8/T.msi.tsv")).unwrap();
+    assert_eq!(
+        msi_t1.matches("\ttrue\n").count(),
+        6,
+        "PoN-guided 25%-purity BAT-25 tumor must mark all 6 loci unstable:\n{msi_t1}"
+    );
+    assert_eq!(msi_t1, msi_t4, "-t 1 vs -t 4 mismatch on .msi.tsv");
+    assert_eq!(msi_t1, msi_t8, "-t 1 vs -t 8 mismatch on .msi.tsv");
+    let qc_t1 = std::fs::read_to_string(dir.path().join("tum_t1/T.qc.tsv")).unwrap();
+    let qc_t4 = std::fs::read_to_string(dir.path().join("tum_t4/T.qc.tsv")).unwrap();
+    let qc_t8 = std::fs::read_to_string(dir.path().join("tum_t8/T.qc.tsv")).unwrap();
+    assert!(qc_t1.contains("\tMSI_High\t"), "Expected MSI_High in .qc.tsv:\n{qc_t1}");
+    assert_eq!(qc_t1, qc_t4, "-t 1 vs -t 4 mismatch on .qc.tsv");
+    assert_eq!(qc_t1, qc_t8, "-t 1 vs -t 8 mismatch on .qc.tsv");
+
+    // 4. Also confirm embedded `.gann` SECTION_MSI_PON works without standalone `--msi-pon`
+    let st_g = Command::new(spurfowl_bin())
+        .args([
+            "-t", "4", "profile",
+            "-x", sidx_p.to_str().unwrap(),
+            "-d", gann_p.to_str().unwrap(),
+            "--mode", "somatic",
+            "--no-dedup", "--no-adapter-trim",
+            "-1", t_r1.to_str().unwrap(),
+            "-2", t_r2.to_str().unwrap(),
+            "-o", dir.path().join("tum_gann/T").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_g.status.success(), "profile -d with embedded MSI PoN failed: {}", String::from_utf8_lossy(&st_g.stderr));
+    let msi_gann = std::fs::read_to_string(dir.path().join("tum_gann/T.msi.tsv")).unwrap();
+    assert_eq!(
+        msi_gann.matches("\ttrue\n").count(),
+        6,
+        "Embedded .gann SECTION_MSI_PON must mark all 6 loci unstable:\n{msi_gann}"
+    );
+    let qc_gann = std::fs::read_to_string(dir.path().join("tum_gann/T.qc.tsv")).unwrap();
+    assert!(qc_gann.contains("\tMSI_High\t"), "Embedded .gann SECTION_MSI_PON must call MSI_High:\n{qc_gann}");
+
+    // 5. P2-SF-P2-2: Verify `build-msi-pon` resolves manifest-relative paths against
+    //    `manifest.parent()` and deduplicates canonicalized `.sprof` inputs without inflating
+    //    `N_Normals` or collapsing empirical SD.
+    let sub_dir = dir.path().join("rel_manifest_dir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let rel_manifest = sub_dir.join("normals_rel.tsv");
+    {
+        let mut mf = std::fs::File::create(&rel_manifest).unwrap();
+        writeln!(mf, "sample\tpath").unwrap();
+        for n in 0..6usize {
+            // Relative path from `rel_manifest_dir/` back up to `dir.path()`
+            writeln!(mf, "N{n}\t../norm_{n}.sprof").unwrap();
+        }
+        // Intentionally duplicate norm_0 and norm_1 inside manifest!
+        writeln!(mf, "N0_dup\t../norm_0.sprof").unwrap();
+        writeln!(mf, "N1_dup\t../norm_1.sprof").unwrap();
+    }
+    let pon_dedup_gz = dir.path().join("dedup.msipon.tsv.gz");
+    let st_dedup = Command::new(spurfowl_bin())
+        .args([
+            "build-msi-pon",
+            "-x", sidx_p.to_str().unwrap(),
+            // Also pass norm_0 and norm_2 via --inputs to test cross-source deduplication!
+            "--inputs",
+            sprof_args[0].as_str(),
+            sprof_args[2].as_str(),
+            "--manifest", rel_manifest.to_str().unwrap(),
+            "--min-dp", "15",
+            "--min-normals", "5",
+            "-o", pon_dedup_gz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st_dedup.status.success(),
+        "build-msi-pon relative manifest + dedup failed: {}",
+        String::from_utf8_lossy(&st_dedup.stderr)
+    );
+    let dedup_stderr = String::from_utf8_lossy(&st_dedup.stderr);
+    assert!(
+        dedup_stderr.contains("skipped 4 duplicate .sprof input(s); using 6 unique normal(s)"),
+        "Expected duplicate-input warning in stderr:\n{dedup_stderr}"
+    );
+    let dedup_entries = spurfowl_core::sann::read_msi_pon_tsv(&pon_dedup_gz).unwrap();
+    assert_eq!(dedup_entries.len(), 6);
+    assert!(
+        dedup_entries.iter().all(|e| e.n_normals == 6),
+        "N_Normals must equal 6 unique normals (never inflated to 10): {:?}",
+        dedup_entries
+    );
+}

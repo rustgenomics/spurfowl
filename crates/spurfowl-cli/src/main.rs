@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 use spurfowl_core::active_region::synthesize_probes_from_assembled;
 use spurfowl_core::biomarkers::{
-    compute_capture_qc, compute_msi, compute_tmb, estimate_contamination, infer_dna_sex,
-    write_msi_tsv, write_tmb_tsv, TmbReport,
+    build_msi_pon_from_sprof_paths, compute_capture_qc, compute_msi_with_pon, compute_tmb,
+    estimate_contamination, infer_dna_sex, write_msi_tsv, write_tmb_tsv, MsiPonTable, TmbReport,
 };
 use spurfowl_core::cnv::{
     call_cnv_and_purity_full, gc_and_length_normalized_log2_depth, write_cnv_focal_tsv,
@@ -38,8 +38,8 @@ use spurfowl_core::orf::OrfAnnotator;
 use spurfowl_core::pileup::{pack_alt_key, pack_genomic_key, run_single_pass_profile, ProfileConfig};
 use spurfowl_core::seq::base_to_2bit;
 use spurfowl_core::sann::{
-    bind_sann_to_sidx, build_gann_from_files, BuildDbConfig, MmapAnn, SannBinding,
-    GNOMAD_FLAG_COMMON_BAF,
+    bind_sann_to_sidx, build_gann_from_files, write_msi_pon_tsv_gz, BuildDbConfig, MmapAnn,
+    SannBinding, GNOMAD_FLAG_COMMON_BAF,
 };
 use spurfowl_core::sprof::{read_sprof_with_meta, write_sprof_with_meta, SprofMeta};
 use spurfowl_core::variants::{
@@ -164,6 +164,9 @@ enum Commands {
         /// Log2 hash-subsampling stride for microbial k-mers (default `3` => 1/8 density).
         #[arg(long = "microbial-stride-shift", default_value_t = DEFAULT_MICROBIAL_STRIDE_SHIFT)]
         microbial_stride_shift: u8,
+        /// Optional per-locus normal MSI Panel-of-Normals TSV / `.msipon.tsv.gz` (embeds `SECTION_MSI_PON`).
+        #[arg(long = "msi-pon")]
+        msi_pon: Option<PathBuf>,
     },
 
     /// Inspect a `.gann` v1 (or legacy `.lann`/`.sann` v1) companion DB and optionally verify REF compatibility against `.sidx`.
@@ -193,6 +196,9 @@ enum Commands {
         /// Optional Panel-of-Normals target depth matrix (`cohort_cnv_pon.tsv`) for PCA-denoised CNV.
         #[arg(long = "cnv-pon")]
         cnv_pon: Option<PathBuf>,
+        /// Optional kit-matched normal MSI Panel-of-Normals (`.msipon.tsv` or `.msipon.tsv.gz`); overrides `.gann` `SECTION_MSI_PON` if both are present.
+        #[arg(long = "msi-pon")]
+        msi_pon: Option<PathBuf>,
         /// Calling mode: `germline` or `somatic` (tumor-only) [default: germline].
         #[arg(long = "mode", default_value = "germline")]
         mode: String,
@@ -393,6 +399,28 @@ enum Commands {
         #[arg(long = "min-bq", default_value_t = 20)]
         min_bq: u8,
     },
+
+    /// Build a per-locus empirical normal MSI Panel-of-Normals (`.msipon.tsv.gz`) from normal `.sprof` checkpoints.
+    BuildMsiPon {
+        /// Path to `.sidx` v3 index matching the normal `.sprof` checkpoints.
+        #[arg(short = 'x', long = "index", required = true)]
+        index: PathBuf,
+        /// Normal `.sprof` checkpoint files (can be combined with `--manifest`).
+        #[arg(long = "inputs", num_args = 1..)]
+        inputs: Vec<PathBuf>,
+        /// Optional text/TSV manifest listing normal `.sprof` paths (1 path per line or `sample\tpath`).
+        #[arg(long = "manifest")]
+        manifest: Option<PathBuf>,
+        /// Minimum spanning reads at a locus for a normal sample to contribute (default `20`).
+        #[arg(long = "min-dp", default_value_t = 20)]
+        min_dp: u32,
+        /// Minimum contributing normal samples required per locus (default `10`).
+        #[arg(long = "min-normals", default_value_t = 10)]
+        min_normals: usize,
+        /// Output path or prefix (writes `<out>` if ending in `.tsv.gz`, otherwise `<out>.msipon.tsv.gz`).
+        #[arg(short = 'o', long = "out", required = true)]
+        out: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -509,6 +537,7 @@ fn run() -> Result<()> {
             no_builtin_masks,
             microbial_manifest,
             microbial_stride_shift,
+            msi_pon,
         } => {
             let t0 = Instant::now();
             let cfg = BuildDbConfig {
@@ -529,12 +558,13 @@ fn run() -> Result<()> {
                 include_builtin_masks: !no_builtin_masks,
                 microbial_manifest_path: microbial_manifest,
                 microbial_stride_shift,
+                msi_pon_path: msi_pon,
                 ..BuildDbConfig::default()
             };
             ensure_parent_dir(&out)?;
             let stats = build_gann_from_files(&out, &cfg)?;
             eprintln!(
-                "[spurfowl build-db] Built {} (.gann v1) in {:.2}s | gnomad={} gnomad_indels={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} microbial_taxa={} kmers={}",
+                "[spurfowl build-db] Built {} (.gann v1) in {:.2}s | gnomad={} gnomad_indels={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} msi_pon={} microbial_taxa={} kmers={}",
                 out.display(),
                 t0.elapsed().as_secs_f64(),
                 stats.num_gnomad_snps,
@@ -545,6 +575,7 @@ fn run() -> Result<()> {
                 stats.num_fp_snps,
                 stats.num_cell_lines,
                 stats.num_masked_regions,
+                stats.num_msi_pon_loci,
                 stats.num_microbial_taxa,
                 stats.num_microbial_kmers
             );
@@ -575,6 +606,7 @@ fn run() -> Result<()> {
             println!("  Cell Lines:      {}", h.num_cell_lines);
             println!("  Masked Regions:  {}", h.num_masked_regions);
             println!("  Splice Flanks:   {}", ann.splice_flanks().len());
+            println!("  MSI PoN Loci:    {}", ann.summary().num_msi_pon_loci);
             println!(
                 "  Microbial Taxa:  {} ({} k-mers, k={}, stride=1/{})",
                 h.num_microbial_taxa,
@@ -600,6 +632,7 @@ fn run() -> Result<()> {
             db,
             gtf,
             cnv_pon,
+            msi_pon,
             mode,
             r1,
             r2,
@@ -721,7 +754,18 @@ fn run() -> Result<()> {
             } else {
                 compute_tmb(&idx, &profile, None, &variants, eff_min_dp.max(10), 10)
             };
-            let msi = compute_msi(&idx, &profile.msi_counts, None, 15);
+            let msi_pon_table = match &msi_pon {
+                Some(p) => Some(MsiPonTable::from_tsv(p)?),
+                None => None,
+            };
+            let msi = compute_msi_with_pon(
+                &idx,
+                &profile.msi_counts,
+                None,
+                msi_pon_table.as_ref(),
+                ann.as_ref(),
+                15,
+            );
             let cap_qc = compute_capture_qc(&idx, &profile, &variants);
             let contam = estimate_contamination(&profile, ann.as_ref(), binding.as_ref());
             let sex = infer_dna_sex(&idx, &profile, &variants);
@@ -1331,7 +1375,7 @@ fn run() -> Result<()> {
                 let qc = compute_capture_qc(&idx, &prof, &vars);
                 let contam = estimate_contamination(&prof, ann.as_ref(), binding.as_ref());
                 let sex = infer_dna_sex(&idx, &prof, &vars);
-                let msi = compute_msi(&idx, &prof.msi_counts, None, 15);
+                let msi = compute_msi_with_pon(&idx, &prof.msi_counts, None, None, ann.as_ref(), 15);
                 let n_pass = vars.iter().filter(|v| v.is_pass()).count();
 
                 let mut fp_status = "No_DB";
@@ -1501,6 +1545,83 @@ fn run() -> Result<()> {
                 paths.qc_tsv.display(),
             );
         }
+
+        Commands::BuildMsiPon {
+            index,
+            inputs,
+            manifest,
+            min_dp,
+            min_normals,
+            out,
+        } => {
+            let t0 = Instant::now();
+            let mut raw_paths = inputs;
+            if let Some(ref mpath) = manifest {
+                let manifest_dir = mpath.parent().unwrap_or_else(|| Path::new("."));
+                let f = File::open(mpath).map_err(|e| SpurfowlError::io_path(mpath, e))?;
+                let reader = BufReader::new(f);
+                for line in reader.lines() {
+                    let line = line?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let cols: Vec<&str> = trimmed.split('\t').collect();
+                    let p_str = if cols.len() >= 2 { cols[1].trim() } else { cols[0].trim() };
+                    if p_str.eq_ignore_ascii_case("path") || p_str.eq_ignore_ascii_case("sprof") {
+                        continue;
+                    }
+                    raw_paths.push(resolve_manifest_path(manifest_dir, p_str));
+                }
+            }
+            if raw_paths.is_empty() {
+                return Err(SpurfowlError::Config(
+                    "build-msi-pon requires at least one normal .sprof via --inputs or --manifest"
+                        .into(),
+                ));
+            }
+            let mut seen_canon: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
+            let mut sprof_paths = Vec::with_capacity(raw_paths.len());
+            let mut skipped_dups = 0usize;
+            for p in raw_paths {
+                let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if seen_canon.insert(canon) {
+                    sprof_paths.push(p);
+                } else {
+                    skipped_dups += 1;
+                }
+            }
+            if skipped_dups > 0 {
+                eprintln!(
+                    "[spurfowl build-msi-pon] WARNING: skipped {skipped_dups} duplicate .sprof input(s); using {} unique normal(s)",
+                    sprof_paths.len()
+                );
+            }
+            let idx = MmapIndex::open(&index)?;
+            let entries = build_msi_pon_from_sprof_paths(&idx, &sprof_paths, min_dp, min_normals)?;
+            let out_path = if out
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.ends_with(".tsv.gz"))
+            {
+                out
+            } else {
+                append_suffix(&out, ".msipon.tsv.gz")
+            };
+            ensure_parent_dir(&out_path)?;
+            write_msi_pon_tsv_gz(&out_path, &entries)?;
+            let poly_masked = entries.iter().filter(|e| e.germline_poly_rate >= 0.05).count();
+            eprintln!(
+                "[spurfowl build-msi-pon] Built {} from {} normal .sprof(s) in {:.2}s | loci={} (min_dp={}, min_normals={}, germline_poly>=5%: {})",
+                out_path.display(),
+                sprof_paths.len(),
+                t0.elapsed().as_secs_f64(),
+                entries.len(),
+                min_dp,
+                min_normals,
+                poly_masked,
+            );
+        }
     }
 
     Ok(())
@@ -1601,7 +1722,7 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
 
 fn resolve_manifest_path(manifest_dir: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
-    if p.is_absolute() || p.exists() {
+    if p.is_absolute() {
         p
     } else {
         let joined = manifest_dir.join(&p);
