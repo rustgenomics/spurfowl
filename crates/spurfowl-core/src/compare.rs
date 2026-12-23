@@ -42,7 +42,7 @@ pub struct PairedSomaticConfig {
     pub max_normal_alt: u32,
     /// Maximum ALT VAF allowed in matched normal (default `0.02`).
     pub max_normal_vaf: f64,
-    /// Minimum Tumor log10-odds `TLOD` (default `5.0`).
+    /// Minimum Tumor log10-odds `TLOD` (default `6.3`).
     pub min_tlod: f64,
     /// Minimum Normal log10-odds `NLOD` favoring `0/0` over `0/1` (default `2.0`).
     pub min_nlod: f64,
@@ -61,7 +61,7 @@ impl Default for PairedSomaticConfig {
             min_normal_dp: 10,
             max_normal_alt: 1,
             max_normal_vaf: 0.02,
-            min_tlod: 5.0,
+            min_tlod: 6.3,
             min_nlod: 2.0,
             max_fisher_p: 0.02,
         }
@@ -369,7 +369,7 @@ pub fn run_paired_somatic(
                 && normal_alt <= 3
                 && normal_vaf <= 0.015
                 && vc.alt_cnt >= 20
-                && vc.vaf >= 0.25
+                && vc.vaf >= 0.20
                 && vc.vaf >= 15.0 * normal_vaf
                 && tlod >= 20.0
                 && nlod >= cfg.min_nlod

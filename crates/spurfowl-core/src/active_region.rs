@@ -137,6 +137,8 @@ pub struct ActiveTileBuffer {
     pub total_tile_reads: u32,
     /// `true` if at least one event on this tile lies in an unpadded core target or `±25 bp` splice flank.
     pub is_core_or_splice: bool,
+    /// `true` if read payloads on this tile were evicted under arena pressure (disables count upscaling).
+    pub was_evicted: bool,
     pub reads: Vec<CompactReadMeta>,
     pub arena: Vec<u8>,
     pub dead_arena_bytes: usize,
@@ -606,6 +608,7 @@ impl ActiveRegionCollector {
                 buf.arena.shrink_to_fit();
                 buf.dead_arena_bytes = 0;
                 buf.ref_reads_stored = 0;
+                buf.was_evicted = true;
                 self.total_arena_bytes = self.total_arena_bytes.saturating_sub(freed);
                 self.arena_evicted_tiles += 1;
                 if let Some(tb) = self.target_arena_bytes.get_mut(&tid) {
@@ -819,7 +822,7 @@ impl ActiveRegionCollector {
                     }
                     CigarOp::Ins(n) => {
                         let nu = n as usize;
-                        if aln_q_off >= 4 && aln_q_off + nu + 4 <= aln_q_len {
+                        if aln_q_off >= 8 && aln_q_off + nu + 8 <= aln_q_len {
                             has_interior_indel = true;
                             event_pos = r_off;
                             if q_off + nu <= q_len {
@@ -834,7 +837,7 @@ impl ActiveRegionCollector {
                         aln_q_off += nu;
                     }
                     CigarOp::Del(n) => {
-                        if aln_q_off >= 4 && aln_q_off + 4 <= aln_q_len {
+                        if aln_q_off >= 8 && aln_q_off + 8 <= aln_q_len {
                             has_interior_indel = true;
                             event_pos = r_off;
                             extracted_hints.push(CigarIndelHint {
@@ -1340,16 +1343,21 @@ pub fn assemble_all_active_regions_with_probes(
                                 unpacked.push((seq, qual, m));
                             }
                         }
-                        // Only extrapolate subsampling scale when the tile actually buffered a
-                        // representative sample (>=32 events / >=24 refs) rather than being truncated
-                        // early by the global arena ceiling on deep (>=150x) WES!
-                        let ev_s = if retained_ev >= 32 && buf.event_reads > retained_ev {
+                        // Only extrapolate subsampling scale when genuine deterministic reservoir
+                        // sampling above the per-tile cap occurred (never on evicted or arena-truncated tiles).
+                        let ev_s = if !buf.was_evicted
+                            && retained_ev >= MAX_EVENT_READS_PER_TILE as u32
+                            && buf.event_reads > retained_ev
+                        {
                             ((buf.event_reads as f64) / (retained_ev as f64)).min(3.0)
                         } else {
                             1.0
                         };
                         let seen_rf = buf.total_tile_reads.saturating_sub(buf.event_reads);
-                        let rf_s = if retained_rf >= 24 && seen_rf > retained_rf {
+                        let rf_s = if !buf.was_evicted
+                            && retained_rf >= MAX_REF_READS_PER_TILE as u32
+                            && seen_rf > retained_rf
+                        {
                             ((seen_rf as f64) / (retained_rf as f64)).min(4.0)
                         } else {
                             1.0
@@ -1479,8 +1487,8 @@ pub fn assemble_all_active_regions_with_probes(
         //   noise tiles (<4 event reads or <4% event rate) and <2.5% high-depth intronic noise tiles.
         let skip_noise = if buf.is_core_or_splice {
             buf.cigar_hints.is_empty()
-                && buf.total_tile_reads >= 150
-                && buf.event_reads.saturating_mul(65) < buf.total_tile_reads
+                && buf.total_tile_reads >= 100
+                && buf.event_reads.saturating_mul(40) < buf.total_tile_reads
         } else if buf.cigar_hints.is_empty() {
             buf.event_reads < 4 || buf.event_reads.saturating_mul(25) < buf.total_tile_reads
         } else {
@@ -1558,14 +1566,19 @@ pub fn assemble_all_active_regions_with_probes(
                         unpacked.push((seq, qual, m));
                     }
                 }
-                let event_scale =
-                    if retained_events_tile >= 32 && buf.event_reads > retained_events_tile {
-                        ((buf.event_reads as f64) / (retained_events_tile as f64)).min(3.0)
-                    } else {
-                        1.0
-                    };
+                let event_scale = if !buf.was_evicted
+                    && retained_events_tile >= MAX_EVENT_READS_PER_TILE as u32
+                    && buf.event_reads > retained_events_tile
+                {
+                    ((buf.event_reads as f64) / (retained_events_tile as f64)).min(3.0)
+                } else {
+                    1.0
+                };
                 let seen_refs_tile = buf.total_tile_reads.saturating_sub(buf.event_reads);
-                let ref_scale = if retained_refs_tile >= 24 && seen_refs_tile > retained_refs_tile {
+                let ref_scale = if !buf.was_evicted
+                    && retained_refs_tile >= MAX_REF_READS_PER_TILE as u32
+                    && seen_refs_tile > retained_refs_tile
+                {
                     ((seen_refs_tile as f64) / (retained_refs_tile as f64)).min(4.0)
                 } else {
                     1.0
@@ -2199,6 +2212,9 @@ fn score_candidate_haps_window(
 
         let (event_scale, ref_scale) = tile_scales.get(&rep_meta.tile_idx).copied().unwrap_or((1.0, 1.0));
         let scale = if rep_meta.is_event() { event_scale } else { ref_scale };
+        // Never extrapolate non-event (`!is_event()`) supporting REF-reservoir reads by `ref_scale`
+        // into inflated ALT counts: only reservoir-sampled event reads scale ALT support.
+        let alt_scale = if rep_meta.is_event() { event_scale } else { 1.0 };
         let strand_rc = if mate_indices.len() == 2 {
             let m0 = unpacked[mate_indices[0]].2;
             let m1 = unpacked[mate_indices[1]].2;
@@ -2274,7 +2290,7 @@ fn score_candidate_haps_window(
             let ref_thresh = if is_snv { -3.5 } else { -0.5 };
             if delta > alt_thresh {
                 es.alt_cnt_raw += 1;
-                es.alt_cnt_scaled += scale;
+                es.alt_cnt_scaled += alt_scale;
                 es.lod_sum += delta / std::f64::consts::LN_10;
                 if strand_rc {
                     es.alt_rev += 1;
@@ -2288,8 +2304,8 @@ fn score_candidate_haps_window(
                         es.alt_f2r1 += 1;
                     }
                 }
-                es.bq_sum += mean_q * scale;
-                es.mapq_sum += (rep_meta.mapq as f64) * scale;
+                es.bq_sum += mean_q * alt_scale;
+                es.mapq_sum += (rep_meta.mapq as f64) * alt_scale;
             } else if delta <= ref_thresh {
                 let ref_spans = if del_pad <= 10 {
                     frag_span_s <= es.rel_pos && frag_span_e >= edit_end
@@ -2416,15 +2432,18 @@ fn score_candidate_haps_window(
             continue;
         }
         let is_non_snv = !(es.ref_a.len() == 1 && es.alt_a.len() == 1);
-        if collect_probes && is_non_snv {
+        // Only export matched-normal verification probes for candidate non-SNV alleles with
+        // >= 3 raw supporting fragments (matching `min_alt = 3` in somatic calling) so 2-read
+        // deep-WES sequencing noise does not flood un-evictable `forced_tiles` in Matched Normal.
+        if collect_probes && is_non_snv && es.alt_cnt_raw >= 3 {
             for &hi in &es.carrying_haps {
                 winning_hap_indices.insert(hi);
             }
         }
         let scaled_alt = es.alt_cnt_scaled.round() as u32;
         let scaled_ref = es.ref_local_scaled.round() as u32;
-        // Never extrapolate sub-4 raw fragments upward into high-TLOD calls!
-        let final_alt = if es.alt_cnt_raw < 4 {
+        // Never extrapolate low-count (<8 raw) fragments upward into artificial high-TLOD calls!
+        let final_alt = if es.alt_cnt_raw < 8 {
             es.alt_cnt_raw
         } else {
             scaled_alt.max(es.alt_cnt_raw)
@@ -4000,7 +4019,7 @@ mod tests {
         assert!(!col.tiles.contains_key(&(10, 0)));
         assert!(!col.tiles.contains_key(&(11, 0)));
 
-        // Near-end 1-bp deletion at q_off=4 (>=4 bp from both ends) -> MUST trigger!
+        // Near-end 1-bp deletion at q_off=4 (<8 bp from aligned end, e.g. 3-5 bp inline duplex UMI) -> ignore!
         col.record_event_read_prioritized(
             30,
             500,
@@ -4012,7 +4031,21 @@ mod tests {
             None,
             |_| true,
         );
-        assert_eq!(col.tiles[&(14, 0)].event_reads, 1);
+        assert!(!col.tiles.contains_key(&(14, 0)));
+
+        // Strictly interior 1-bp deletion at q_off=8 (>=8 bp from both aligned ends) -> MUST trigger!
+        col.record_event_read_prioritized(
+            32,
+            500,
+            &mk(16, smallvec::smallvec![CigarOp::Match(8), CigarOp::Del(1), CigarOp::Match(142)]),
+            &seq,
+            &qual,
+            true,
+            true,
+            None,
+            |_| true,
+        );
+        assert_eq!(col.tiles[&(16, 0)].event_reads, 1);
 
         // High-BQ 7-bp interior soft-clip (>=6 bp, mean_Q >= 18) -> MUST trigger!
         let mut clip7_aln = mk(15, smallvec::smallvec![CigarOp::SoftClip(7), CigarOp::Match(143)]);
@@ -4021,7 +4054,7 @@ mod tests {
         col.record_event_read_prioritized(31, 500, &clip7_aln, &seq, &qual, true, true, None, |_| true);
         assert_eq!(col.tiles[&(15, 0)].event_reads, 1);
 
-        // Interior 1-bp deletion at q_off=70 (>=4 bp from both ends) -> MUST trigger!
+        // Interior 1-bp deletion at q_off=70 (>=8 bp from both ends) -> MUST trigger!
         col.record_event_read_prioritized(
             3,
             500,
@@ -4277,5 +4310,150 @@ mod tests {
             .expect("36 bp deletion must be recovered from 22 bp soft-clipped reads");
         assert_eq!(del_v.alt_count, 5, "all 5 soft-clipped spanning reads must be counted");
         assert!(del_v.ref_count_local >= 10, "spanning REF reads must be counted, got {}", del_v.ref_count_local);
+    }
+
+    #[test]
+    fn test_no_ref_scale_or_post_eviction_alt_inflation_and_probe_min_alt() {
+        // 1. Build a 400 bp non-repetitive reference and a 2 bp deletion haplotype at offset 180..182.
+        let mut ref_hap = Vec::with_capacity(400);
+        let mut state: u64 = 0x1234_5678_9ABC_DEF1;
+        for _ in 0..400 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ref_hap.push(b"ACGT"[((state >> 60) & 3) as usize]);
+        }
+        let mut del_hap = Vec::with_capacity(398);
+        del_hap.extend_from_slice(&ref_hap[..180]);
+        del_hap.extend_from_slice(&ref_hap[182..]);
+
+        // 4 non-event (`is_event == false`) reads carrying the 2 bp deletion on a deep tile with
+        // `ref_scale = 4.0`, plus 20 REF reads. Previously `ref_scale = 4.0` multiplied 4 raw reads
+        // into `alt_count = 16` (`TLOD ~ 28`), causing massive somatic indel FPs on 175x WES!
+        let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
+        for i in 0..4u32 {
+            let seq = del_hap[110..260].to_vec();
+            let qual = vec![35u8; seq.len()];
+            unpacked.push((
+                seq,
+                qual,
+                CompactReadMeta {
+                    local_start: 110,
+                    arena_off: 0,
+                    frag_id: 100 + i,
+                    seq_len: 150,
+                    left_clip: 0,
+                    right_clip: 0,
+                    tile_idx: 0,
+                    mapq: 60,
+                    flags: 0b0100 | (((i & 1) as u8) << 1), // paired, NOT event
+                },
+            ));
+        }
+        for i in 0..20u32 {
+            let seq = ref_hap[110..260].to_vec();
+            let qual = vec![35u8; seq.len()];
+            unpacked.push((
+                seq,
+                qual,
+                CompactReadMeta {
+                    local_start: 110,
+                    arena_off: 0,
+                    frag_id: 200 + i,
+                    seq_len: 150,
+                    left_clip: 0,
+                    right_clip: 0,
+                    tile_idx: 0,
+                    mapq: 60,
+                    flags: 0b0100,
+                },
+            ));
+        }
+
+        let target = crate::index::TargetRecord {
+            gene_name: crate::index::StrRef { offset: 0, len: 0 },
+            seq_offset: 0,
+            depth_offset: 0,
+            chrom_id: 0,
+            padded_start: 1000,
+            padded_end: 1399,
+            core_start: 1000,
+            core_end: 1399,
+            seq_len: 400,
+            core_bp: 400,
+            gc_x1000: 500,
+            flags: 0,
+        };
+        let mut scales = FxHashMap::default();
+        scales.insert(0u16, (3.0f64, 4.0f64));
+        let mut scratch = PairHmmScratch::new();
+
+        // 4 non-event alt reads must stay exact (4, NOT 16) while REF count still reflects ref_scale.
+        let (vars4, probes4) = score_candidate_haps_window(
+            &target,
+            0,
+            0,
+            400,
+            &ref_hap,
+            &[del_hap.clone()],
+            &scales,
+            &unpacked,
+            2,
+            true,
+            None,
+            &mut scratch,
+        );
+        let del4 = vars4
+            .iter()
+            .find(|v| v.ref_allele.len() == 3 && v.alt_allele.len() == 1)
+            .expect("2 bp deletion must be emitted");
+        assert_eq!(del4.alt_count, 4, "4 non-event reads must NOT inflate via ref_scale");
+        assert_eq!(del4.alt_f1r2 + del4.alt_f2r1, 4);
+        assert!(del4.ref_count_local >= 60, "REF reads should retain ref_scale");
+        assert_eq!(probes4.len(), 1, "alt_cnt_raw >= 3 must emit matched-normal probe");
+
+        // 2-read noise must NOT emit a TumorHaplotypeProbe into Matched Normal's forced_tiles.
+        let unpacked2: Vec<_> = unpacked.iter().skip(2).cloned().collect();
+        let (_, probes2) = score_candidate_haps_window(
+            &target,
+            0,
+            0,
+            400,
+            &ref_hap,
+            &[del_hap],
+            &scales,
+            &unpacked2,
+            2,
+            true,
+            None,
+            &mut scratch,
+        );
+        assert!(probes2.is_empty(), "2-read noise must not emit forced normal probes");
+
+        // Eviction must mark `was_evicted = true` so post-eviction tiles never upscale.
+        let mut col = ActiveRegionCollector::default();
+        let mut seq = vec![b'A'; 150];
+        let qual = vec![b'I'; 150];
+        seq[75] = b'C';
+        let aln = ReadAlignment {
+            target_id: 0,
+            chrom_id: 0,
+            local_start: 10,
+            genomic_start: 1010,
+            ref_len: 150,
+            is_rc: false,
+            mapq: 60,
+            score: 140,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mismatches: 1,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(75), CigarOp::Del(1), CigarOp::Match(75)],
+        };
+        col.record_event_read_prioritized(1, 500, &aln, &seq, &qual, true, true, None, |_| false);
+        assert!(!col.tiles[&(0, 0)].was_evicted);
+        col.evict_matching(|b| !b.is_core_or_splice);
+        assert!(col.tiles[&(0, 0)].was_evicted, "evict_matching must set was_evicted=true");
+        assert!(col.tiles[&(0, 0)].reads.is_empty());
     }
 }

@@ -9,7 +9,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome (WES) and targeted DNA panel FASTQs.**
 
-`spurfowl` (`v0.5.0`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.4.5`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 16`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.5 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
+`spurfowl` (`v0.5.1`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/rustgenomics/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/rustgenomics/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.4.5`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 16`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.2–1.9 GiB` peak memory on 55–85× human WES (`4.26 GiB` on 175× paired duplex-UMI WES).
 
 <br clear="right" />
 
@@ -131,11 +131,12 @@ Evaluated with [`eval_giab.py`](benchmarks/eval_giab.py) and [`eval_hap_equiv.py
 | `v0.1.0` | Trimmed exact-allele | 98.98% / 97.61% | 98.29% | 93.38% / 89.90% | 91.61% | 98.01% | 99.37% | 189.8 s (`-t 8`) | 1.63 GiB |
 | `v0.2.0` | Local hap-equiv\* | 99.00% / 97.63% | 98.30% | 96.34% / 90.88% | 93.53% | 98.10% | 99.39% | 48.8 s (`-t 8`) / 36.8 s (`-t 12`) | 1.08 GiB |
 | `v0.3.0` | Trimmed exact-allele | 99.00% / 97.62% | 98.30% | 95.77% / 90.35% | 92.98% | 98.08% | 99.39% | 45.74 s (`-t 8`) / 33.89 s (`-t 12`) | 1.08 GiB *(1.12 GiB @ `-t 12`)* |
-| **`v0.4.3`** | **Trimmed exact-allele** | **98.99% / 97.62%** | **98.30%** | **95.35% / 90.88%** | **93.06%** | **98.08%** | **99.38%** | **31.74 s (`-t 8`) / 23.73 s (`-t 12`)** | **1.33 GiB** *(1.43 GiB @ `-t 12`, `0` evicted)* |
+| `v0.4.3` | Trimmed exact-allele | 98.99% / 97.62% | 98.30% | 95.35% / 90.88% | 93.06% | 98.08% | 99.38% | 31.74 s (`-t 8`) / 23.73 s (`-t 12`) | 1.33 GiB *(1.43 GiB @ `-t 12`, `0` evicted)* |
+| **`v0.5.0`** | **Trimmed exact-allele** | **99.09% / 97.61%** | **98.34%** | **95.45% / 90.97%** | **93.15%** | **98.13%** | **99.35%** | **33.96 s (`-t 8`) / 26.24 s (`-t 12`)** | **1.34 GiB** *(1.32 GiB @ `-t 12`, `0` evicted)* |
 
-*\*`eval_hap_equiv.py` is a lightweight allele-level local haplotype-equivalence approximation (not full diploid `rtg vcfeval` / `hap.py`). `-t 8`, `-t 12` (`786k PE/s`), and `-t 16` produce 11/11 SHA-256 bit-identical outputs.*
+*\*`eval_hap_equiv.py` is a lightweight allele-level local haplotype-equivalence approximation (not full diploid `rtg vcfeval` / `hap.py`). `-t 8`, `-t 12` (`711k PE/s` in `v0.5.0`), and `-t 16` produce 11/11 SHA-256 bit-identical outputs.*
 
-- **Capture & QC:** `Mapped 92.15%`, `On-target 63.75%`, `Decoy 7.13%`, `Duplicates 8.70%`, `Adapter-trimmed 3.69%`, `PolyG-trimmed 0.51%`, `Mean/Median DP 55.1× / 49.0×`, `≥10× 98.00%`, `≥20× 92.42%`, `Fold80 1.84`, `Insert median 253 bp`, `Ti/Tv 2.261`, `MSI 1.73% (MSS)`, `XY_Male`, `0` focal CNVs, `Arena_Dropped = 0`.
+- **Capture & QC (`v0.5.0`):** `Mapped 92.14%`, `On-target 63.76%`, `Decoy 7.13%`, `Duplicates 8.70%`, `Adapter-trimmed 3.69%`, `PolyG-trimmed 0.51%`, `Mean/Median DP 55.1× / 49.0×`, `≥10× 98.00%`, `≥20× 92.42%`, `Fold80 1.84`, `Insert median 253 bp`, `Ti/Tv 2.272`, `MSI 1.88% (MSS)` *(7-bin DM fallback)*, `Contam_Alpha 0.0000 (Clean)`, `XY_Male`, `0` focal CNVs, `Arena_Dropped = 0`.
 
 ### 3. SEQC2 HCC1395 / HCC1395BL Paired Somatic WES (`SRR7890876` + `SRR7890880`, 68.4M 2×150 PE)
 
@@ -145,37 +146,43 @@ Evaluated with [`eval_seqc2.py`](benchmarks/eval_seqc2.py) on `grch38_gencode_v5
 |---|---:|---:|---:|---|---|---|---|---:|---:|
 | `v0.1.0` | 93.55% / 64.12% *(66.5% w/ MNVs)* | 76.08% | 26 | 10 / 5 *(40.4 Mb)* | `Same_Donor_Tumor_LOH` | `XX_Female` / `XX_Female` | 1.00 / 2.80 | 644.1 s | 1.49 GiB |
 | `v0.2.0` | 93.77% / 63.95% *(66.33% w/ MNVs)* | 76.04% | 25 | 10 / 5 *(40.4 Mb)* · 8 / 1 *(32.8 Mb CDS)* | `Same_Donor_Tumor_LOH` | `XX_Female` / `XO_or_LOY`† | 1.00 / 2.80 | 184.7 s (`-t 12`) | 1.47 GiB |
-| **`v0.4.3`** | **91.33% / 66.33%** *(69.05% w/ MNVs)* | **76.85%** | **37** | **17 / 7** *(70.83% F1, 40.4 Mb)* | **`Related_or_Contaminated`** | **`XX_Female` / `XO_or_LOY`**† | **1.00 / 2.80** | **110.8 s (`-t 12`)** *(1.85 min)* | **1.25 GiB** |
+| `v0.4.3` | 91.33% / 66.33% *(69.05% w/ MNVs)* | 76.85% | 37 | 17 / 7 *(70.83% F1, 40.4 Mb)* | `Related_or_Contaminated` | `XX_Female` / `XO_or_LOY`† | 1.00 / 2.80 | 110.8 s (`-t 12`) *(1.85 min)* | 1.25 GiB |
+| **`v0.5.1`** | **92.31% / 65.31%** *(68.03% w/ MNVs)* | **76.49%** | **32** | **16 / 7** *(68.09% F1, 40.4 Mb)* | **`Related_or_Contaminated`** | **`XX_Female` / `XO_or_LOY`**† | **1.00 / 3.00** | **120.5 s (`-t 12`)** *(2.01 min)* | **1.16 GiB** |
 
 *†Germline calling on the matched normal eliminates low-MAPQ chrX paralog false-hets, recovering `HCC1395BL`'s published monosomy X (`45,X`) karyotype.*
 
-- **Coding accuracy (32.78 Mb unpadded CDS):** `94.27%` SNV precision (`329/493` TP, `20` FP, `F1 = 78.15%`, `69.37%` recall incl. MNVs) and `88.89%` somatic indel precision (`8/21` TP, `1` FP, `F1 = 53.33%`), with `0` dropped arena reads.
-- **Biological signals recovered:** Near-triploid `Est_Ploidy = 2.80` (`Est_Purity = 1.00`), `MSI = 0.86% (MSS)`, `CDKN2A` `Focal_HomDel` (`est_CN = 0.02`), 100% acquired LOH across chr1p, `BRCA2` `p.E1593*` (`c.4777G>T`, `VAF = 0.422`), `TMB_Nonsyn = 16.38/Mb`, and automatic `34.2%` TruSeq adapter/dovetail trimming.
+- **Coding accuracy (32.78 Mb unpadded CDS, `v0.5.1`):** `93.07%` SNV precision / `68.15%` recall (`336/493` TP, `25` FP, **`F1 = 78.69%`**, `71.20%` recall incl. MNVs) and **`66.67%` somatic indel F1** (`13/21` TP, `5` FP; up from `53.33%` in `v0.4.3`), with `0` evicted tiles and `0` dropped arena reads.
+- **Biological signals recovered (`v0.5.1`):** Near-triploid `Est_Ploidy = 3.00` (`Est_Purity = 1.00`), `MSI = 0.86% (MSS)`, `CDKN2A` `Focal_HomDel` (`est_CN = 0.02`), acquired LOH across chr1p, `BRCA2` `p.E1593*` (`c.4777G>T`, `VAF = 0.422`), `TMB_Nonsyn = 17.01/Mb`, and automatic `34.2%` TruSeq adapter/dovetail trimming.
 
-### 4. Additional Public WES Datasets (`v0.2.0`, `grch38_gencode_v50.sidx`, Zero Vendor BED)
+### 4. Additional Public WES Datasets (`v0.5.1`, `grch38_gencode_v50.sidx`, Zero Vendor BED)
 
 | Dataset (SRA) | Mode / Depth | Validation Metrics & Key Findings | Wall Time (`-t 8`) | Peak Footprint |
 |---|---|---|---:|---:|
-| **GIAB HG001 / NA12878** (`SRR14724463`, 37.3M PE) | Germline, `80.8×` | Captured CDS (`32.29 Mb`): **SNV F1 94.81%** (`95.49%` P / `94.15%` R), **Indel F1 84.59%** (`92.33%` P / `78.05%` R), **GT Conc. 99.56%**. All GENCODE CDS (`33.56 Mb`): SNV F1 `91.50%`, Indel F1 `76.35%` exact (`77.26%` hap-equiv). `MSI 1.82% (MSS)`, `XX_Female`, `0` focal CNVs, `22.0%` TruSeq adapters auto-trimmed. | **118.3 s** *(315k PE/s)* | **1.31 GiB** |
-| **Parental HCT116 CRC** (`SRR5192948`, 39.2M PE) | Tumor-only, `82.0×` | **`MSI = 33.30% (MSI_High)`** (`19.2×` separation vs. HG002's `1.73%`), `XO_or_LOY` (`45,X,-Y`), `TMB = NA` (no gnomAD `.gann` DB). Recovered 8/8 hallmark drivers with MANE Select HGVS: *KRAS* `p.G13D`, *PIK3CA* `p.H1047R`, *CTNNB1* `p.S45del`, *MLH1* `p.S252*`, *MSH3* `p.K383fs*32`, *TGFBR2* `p.K128fs*35`, *ACVR2A* `p.K437fs*5`, *BAX* `p.E41fs*19`. | **54.0 s** *(726k PE/s)* | **1.81 GiB** |
-| **COLO829 / COLO829BL** (`SRR29788256` + `SRR29788255`, 176.7M PE) | Paired somatic, `174× / 182×` | NYGC GRCh38 v6 HC CDS (`37.06 Mb`): **SNV F1 89.75%** (`89.09%` P / `90.42%` R; `302/334` TP, `37` FP), **UV MNVs 7/8** (`0` FP), **HC Indel F1 71.43%** (`5/7` TP, `2` FP; incl. *CDKN2A* `p.A68fs*51`, *GRIK4* `p.Y444fs*46`). Recovered *BRAF* `p.V600E`, *SF3B1* `p.P718L`, `TMB 5.54/Mb`, `Ploidy 3.10`, `MSI 0.92% (MSS)`, somatic LOY + chrX gain. | **709.4 s** *(11.8 min)* | **2.85 GiB** |
+| **GIAB HG001 / NA12878** (`SRR14724463`, 37.3M PE) | Germline, `80.8×` | Captured CDS (`32.29 Mb`): **SNV F1 94.78%** (`95.42%` P / `94.15%` R), **Indel F1 85.80%** (`93.88%` P / `79.01%` R; `+1.21` pts vs. `v0.2.0`), **GT Conc. 99.55%**. All GENCODE CDS (`33.56 Mb`): SNV F1 `91.46%`, Indel F1 `77.43%`. Built-in QC: `Confirmed_Match: GM12878`, `Mycoplasma Clean`, `Contam_Alpha 0.0000`, `MSI 1.99% (MSS)`, `Ploidy 2.00`, `XX_Female`, `0` focal CNVs, `22.0%` TruSeq adapters auto-trimmed, `0` drops. | **78.7 s** *(474k PE/s; `1.50×` faster vs. `v0.2.0`)* | **1.70 GiB** |
+| **Parental HCT116 CRC** (`SRR5192948`, 39.2M PE) | Tumor-only, `82.0×` | **`MSI = 19.59% (MSI_High)`** (`10.4×` separation vs. HG002's `1.88%` under the 7-bin DM fallback), `Confirmed_Match: HCT 116`, `Mycoplasma Clean`, `XO_or_LOY` (`45,X,-Y`), `Ploidy 2.20`, `TMB = NA` (no gnomAD `.gann` DB), `0` drops. Recovered 8/8 hallmark drivers with MANE Select HGVS: *KRAS* `p.G13D`, *PIK3CA* `p.H1047R`, *CTNNB1* `p.S45del`, *MLH1* `p.S252*`, *MSH3* `p.K383fs*32`, *TGFBR2* `p.K128fs*35`, *ACVR2A* `p.K437fs*5`, *BAX* `p.E41fs*19`. | **45.7 s** *(858k PE/s; `1.18×` faster vs. `v0.2.0`)* | **1.92 GiB** |
+| **COLO829 / COLO829BL** (`SRR29788256` + `SRR29788255`, 176.7M PE) | Paired somatic, `174× / 182×` | NYGC GRCh38 v6 HC CDS (`37.06 Mb`): **SNV F1 87.79%** (`85.31%` P / `90.42%` R; `302/334` TP, `52` FP), **UV MNVs 7/8** (`0` FP), **HC Indel F1 66.67%** (`5/7` TP, `3` FP; incl. *CDKN2A* `p.A68fs*51`, *GRIK4* `p.Y444fs*46`). Recovered *BRAF* `p.V600E`, *SF3B1* `p.P718L`, `TMB 5.80/Mb`, `Purity 0.95`, `Ploidy 3.10`, `MSI 0.91% (MSS)`, somatic LOY + chrX gain, `0` arena drops. | **516.5 s** *(8.6 min; `1.37×` faster vs. `v0.2.0`)* | **4.26 GiB** |
 
-### 5. Synthetic Smoke & Determinism (`wes_bench`, `v0.3.0`)
+### 5. Synthetic Smoke & Determinism (`wes_bench`, `v0.5.1`)
 
 End-to-end pipeline verification on a 12 Mb 6-chromosome synthetic panel (1,200 exons, 24 98%-identical paralog decoys, 279,160 2×150 PE reads, 15% duplicates, 78 planted variants, 10 FFPE C>T artifacts):
 
-| Step | `v0.3.0` Result |
+| Step | `v0.5.1` Result |
 |---|---|
-| `.sidx` v3 build | **0.05 s**, 6.03 MB index, 37.3 MB peak footprint |
-| `spurfowl profile` (`-t 1` / `-t 4` / `-t 8`) | **0.69 s** (`402.7k PE/s`) / **0.21 s** (`1.318M PE/s`) / **0.14 s** (`1.976M PE/s`, 115.6 MB) |
+| `.sidx` v3 build | **0.06 s**, 6.03 MB index, 43.0 MB peak footprint |
+| `spurfowl profile` (`-t 1` / `-t 4` / `-t 8`) | **0.69 s** (`403.2k PE/s`) / **0.22 s** (`1.251M PE/s`) / **0.15 s** (`1.818M PE/s`, 132.1 MB footprint) |
 | Accuracy & artifact rejection | **78/78** planted variants (`F1 = 1.0000`), **10/10** FFPE C>T rejected, **0/24** paralog FPs |
 | Bitwise determinism (`-t 1` vs `-t 8`) | **100% bit-for-bit identical** `.variants.vcf.gz` |
+
+### 6. MSI PoN & CNV Calibration Validation (`v0.5.0`+)
+
+- **Real 1000 Genomes Phase 3 PCR+ WES MSI PoN (`scripts/build_1000g_msi_pon.sh`):** Streamed 6 diverse `100–101 bp` PE normals across all 5 superpopulations (`EUR/CEU SRR764689`, `AFR/LWK SRR764747`, `EAS/CDX SRR794445`, `SAS/PJL SRR794711`, `AMR/PUR SRR791955`, `AFR/YRI SRR748214`; `21–29 s`/exome at `-t 8`) → `spurfowl build-msi-pon --min-dp 20 --min-normals 5` (`5.23 s`, `447` loci, `11.3 KB` `.msipon.tsv.gz`, `36.0 KB` `.gann` `SECTION_MSI_PON` `CRC32 OK`, flagging `33/447` [`7.4%`] cross-ancestry polymorphic loci). On held-out real normal `SRR764691` (`21.0M` PE, `37.1×`, `21.25 s`), **PoN-covered loci achieved `0 / 390` (`0.00%`) false positives** (masking all 3/3 germline polymorphisms flagged by PoN-free DM; both modes called **`MSS`**, `1.22%` PoN-guided / `1.32%` PoN-free DM).
+- **Synthetic MSI & CNV stress matrices (`cargo test --release`, 64/64 passing):** PoN-free 7-bin Dirichlet-Multinomial fallback achieves **`0/6` FPs** on `300×–1000×` sub-geometric Illumina PCR stutter (`L = 10–35 bp`) and heterozygous/homozygous `-2..-4 bp` germline indels while calling canonical `BAT-25`/`NR-21`/`HP18` multi-step MSI-H ladders across `30%–80%` purity (and PoN-guided rescues `20%–30%` low-purity MSI-H). CNV polish (`n/(n+10)` SNP-count shrinkage + C¹ smoothstep `psi` ramp) recorded **0 regressions across 37 held-out scenarios** (`3` sparse-SNP improvements, `4/4` WGD `35%–90%`, `20%/30%` low-purity, and **`0/400` false CNVs** across overdispersed diploid normals `ρ = 0.015–0.060`).
 
 ---
 
 ## Limitations & Scope
 
-- **Ultra-deep WES arena ceiling:** Active-region read buffering defaults to `1024 MiB` (`--max-arena-mb`) with deterministic reservoir sampling and cold-tile eviction (`0` evicted tiles on 55–180× human WES). On ultra-deep amplicon panels, inspect `Arena_Dropped_Reads` (`.qc.tsv`) or `Tumor_Arena_Dropped` / `Normal_Arena_Dropped` (`.somatic.qc.tsv`) and raise `--max-arena-mb` if non-zero.
+- **Ultra-deep WES arena ceiling:** Active-region read buffering defaults to `1024 MiB` (`--max-arena-mb`) with deterministic reservoir sampling and cold-tile eviction (`0` dropped reads across 55–182× human WES, including 175×/182× inline duplex-UMI `COLO829/BL`). On ultra-deep amplicon panels, inspect `Arena_Dropped_Reads` (`.qc.tsv`) or `Tumor_Arena_Dropped` / `Normal_Arena_Dropped` (`.somatic.qc.tsv`) and raise `--max-arena-mb` if non-zero.
 - **Checkpoint `compare` vs. raw-FASTQ `compare`:** Using `--normal-profile` reuses compact `.sprof` v5 checkpoints without raw normal reads, skipping matched-normal Pair-HMM haplotype re-scoring (`Normal_Probe_Verified = false`). Supply raw normal FASTQs when maximum somatic indel specificity is required.
 - **Single-pass UMI consensus:** Duplicate collapsing is exact across the entire FASTQ, whereas best-BQ representative selection and UMI consensus run within each 4,096-pair streaming chunk to remain under `< 2 GiB` RAM without BAM sorting.
 - **Focal CNV & tumor-only TMB baselines:** Calling `Focal_Amp` / `Focal_HomDel` requires either a matched normal (`>= 10×` mean gene depth) or a `--cnv-pon` baseline. Tumor-only `TMB` requires a `-d <db.gann>` populated with gnomAD allele frequencies; otherwise `spurfowl` reports `NA`.

@@ -3060,7 +3060,7 @@ fn scan_ungapped_subspan_mismatches(
         let qi = q_sub_start + pos_k;
         let dist_end = qi.min(q_last.saturating_sub(qi)) as u16;
         let local_pos = sub_s + pos_k as u32;
-        if dist_end >= 4 {
+        if dist_end >= 8 {
             mm_out.push(local_pos);
         }
         let alt_2b = base_to_2bit(base);
@@ -3220,7 +3220,7 @@ fn accumulate_single_into_pileup(
         }
         let clustered_mm_pos = mm_positions
             .windows(2)
-            .find(|w| w[1].saturating_sub(w[0]) <= 12)
+            .find(|w| w[1].saturating_sub(w[0]) <= 6)
             .map(|w| w[0]);
         if is_clipped || clustered_mm_pos.is_some() {
             shard.active_collector.record_event_read_prioritized(
@@ -3281,7 +3281,7 @@ fn accumulate_single_into_pileup(
 
         let ref_b = merge_ref_buf[(local_pos - span_start) as usize];
         if base != ref_b && base != b'N' && ref_b != b'N' {
-            if dist_end >= 4 {
+            if dist_end >= 8 {
                 mm_positions.push(local_pos);
             }
             let alt_2b = base_to_2bit(base);
@@ -3302,7 +3302,7 @@ fn accumulate_single_into_pileup(
 
     let clustered_mm_pos = mm_positions
         .windows(2)
-        .find(|w| w[1].saturating_sub(w[0]) <= 12)
+        .find(|w| w[1].saturating_sub(w[0]) <= 6)
         .map(|w| w[0]);
     if aln.indels > 0 || is_clipped || clustered_mm_pos.is_some() {
         shard.active_collector.record_event_read_prioritized(
@@ -3701,7 +3701,7 @@ fn accumulate_paired_into_pileup(
                                         )
                                     };
                                     if base != ref_b && base != b'N' && ref_b != b'N' {
-                                        if dist_end >= 4 {
+                                        if dist_end >= 8 {
                                             if is_r1 {
                                                 mm1.push(local_pos);
                                             } else {
@@ -3792,7 +3792,7 @@ fn accumulate_paired_into_pileup(
             (false, false) => {}
         }
 
-        let c1 = mm1.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
+        let c1 = mm1.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 6).map(|w| w[0]);
         if r1_clipped || c1.is_some() {
             shard.active_collector.record_event_read_prioritized(
                 frag_id,
@@ -3810,7 +3810,7 @@ fn accumulate_paired_into_pileup(
                 .active_collector
                 .record_supporting_ref_read(frag_id, r1, r1_seq, r1_qual, is_f1r2, true);
         }
-        let c2 = mm2.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
+        let c2 = mm2.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 6).map(|w| w[0]);
         if r2_clipped || c2.is_some() {
             shard.active_collector.record_event_read_prioritized(
                 frag_id,
@@ -3949,7 +3949,7 @@ fn accumulate_paired_into_pileup(
 
         let ref_b = merge_ref_buf[(local_pos - u_s) as usize];
         if base != ref_b && base != b'N' && ref_b != b'N' {
-            if dist_end >= 4 {
+            if dist_end >= 8 {
                 if (src_mask & 1) != 0 {
                     mm1.push(local_pos);
                 }
@@ -3973,7 +3973,7 @@ fn accumulate_paired_into_pileup(
         }
     }
 
-    let c1 = mm1.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
+    let c1 = mm1.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 6).map(|w| w[0]);
     if r1.indels > 0 || r1_clipped || c1.is_some() {
         shard.active_collector.record_event_read_prioritized(
             frag_id,
@@ -3991,7 +3991,7 @@ fn accumulate_paired_into_pileup(
             .active_collector
             .record_supporting_ref_read(frag_id, r1, r1_seq, r1_qual, is_f1r2, true);
     }
-    let c2 = mm2.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 12).map(|w| w[0]);
+    let c2 = mm2.windows(2).find(|w| w[1].saturating_sub(w[0]) <= 6).map(|w| w[0]);
     if r2.indels > 0 || r2_clipped || c2.is_some() {
         shard.active_collector.record_event_read_prioritized(
             frag_id,

@@ -2,6 +2,19 @@
 
 All notable changes to Spurfowl are documented in this file.
 
+## [0.5.1] - 2026-12-23
+
+### Fixed
+- **Deep-WES / Inline Duplex-UMI Active-Region Hardening (`active_region.rs`, `pileup.rs`):**
+  - Restored the strictly interior CIGAR tip-indel guard (`aln_q_off >= 8` from both aligned ends) so `3–5 bp` inline duplex UMI artifacts (e.g., `COLO829`/`COLO829BL` 175×/182× WES) cannot flood the `1024 MiB` active-region arena, eliminating `3.70M` / `5.19M` arena dropped reads (`→ 0` / `0`) and cutting peak memory by `1.03 GiB` (`5.29 GiB → 4.26 GiB`).
+  - Added `was_evicted` tracking on `ActiveTileBuffer`, restricted reservoir scaling strictly to non-evicted capped tiles, stopped scaling non-event ALT reads by `ref_scale`, raised the raw-ALT sub-scaling floor (`4 → 8`), and required `alt_cnt_raw >= 3` for `TumorHaplotypeProbe` export — collapsing `COLO829` HC Indel FPs from `248 → 3` (`3.09% → 66.67%` F1) and restoring `TMB` (`13.41 → 5.80/Mb`).
+  - Restored read-end mismatch distance `dist_end >= 8` and tightened `clustered_mm` spacing (`<= 6 bp`).
+- **Paired Somatic LOD & Triploid/Tetraploid TiN Rescue (`compare.rs`):**
+  - Restored `PairedSomaticConfig::default().min_tlod` from `5.0 → 6.3` (cutting low-LOD `5.0–6.3` SNV FPs across deep WES while preserving sub-5% VAF sensitivity) and lowered the deep-WES (`normal_dp >= 100`) `tin_index_hop` SNV/MNV VAF floor from `0.25 → 0.20` for clonal single-copy mutations on triploid/tetraploid tumors, recovering `7/8` UV `CC>TT` MNVs on `COLO829/BL` (`87.79%` HC SNV F1, `90.42%` recall, `0` extra FPs).
+
+### Benchmarks
+- Refreshed `README.md` public WES benchmarks on `v0.5.1` (`SEQC2 HCC1395/BL`, `GIAB HG001`, `Parental HCT116`, `COLO829/BL`, and `wes_bench`).
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
