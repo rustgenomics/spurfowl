@@ -33,7 +33,7 @@
 Download archives and `SHA256SUMS.txt` for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) from [GitHub Releases](https://github.com/rustgenomics/spurfowl/releases).
 
 ### From crates.io
-Requires Rust `>= 1.87`, `cmake`, and a C compiler (for `zlib-ng`):
+Requires Rust `>= 1.87` (pure-Rust SIMD `zlib-rs` backend):
 ```bash
 cargo install spurfowl
 ```
