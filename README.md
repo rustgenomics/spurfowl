@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/rustgenomics/spurfowl/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/spurfowl/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/spurfowl.svg)](https://crates.io/crates/spurfowl)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25722259.svg)](https://doi.org/10.5281/zenodo.25722259)
 [![MSRV](https://img.shields.io/badge/MSRV-1.87%2B-blue.svg)](https://github.com/rustgenomics/spurfowl/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/rustgenomics/spurfowl/blob/main/LICENSE)
 
